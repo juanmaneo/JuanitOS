@@ -1,107 +1,58 @@
 <!-- SPDX-License-Identifier: BSD-3-Clause -->
 # Secure Boot with your own keys
 
-JuanitOS does not ship a key signed by Microsoft, so firmware with
-its factory keys refuses its boot files. Instead, the owner makes a
-key hierarchy of their own and signs the installed system's boot files
-with it. Then they enroll the keys and turn Secure Boot on. Everything is
-done by `jos secureboot` on the installed dom0, with the `openssl` of
-the base system.
+JuanitOS is not signed by Microsoft, so firmware with its factory keys refuses to run its boot files. Instead, you make your own keys, sign the installed system's boot files, and enroll your keys in the firmware. Everything is done by `jos secureboot`, on the installed system.
 
-The live ISO is not signed: boot it, and install, with Secure Boot off.
+The live ISO is not signed. Boot it, and install it, with Secure Boot off.
 
 ## The keys
 
-| Key | Signs | Firmware variable |
-|-----|-------|-------------------|
-| PK, Platform Key | changes to PK and KEK | `PK` |
-| KEK, Key Exchange Key | changes to db | `KEK` |
-| db, signature database key | the boot files | `db` |
+| Key                       | Signs                       | Firmware variable |
+|---------------------------|-----------------------------|-------------------|
+| PK, Platform Key          | changes to PK and KEK       | `PK`              |
+| KEK, Key Exchange Key     | changes to the signature database | `KEK`       |
+| db, signature database key | the boot files             | `db`              |
 
-They live in `/usr/local/etc/juanitos/secureboot/`, which is mode 700,
-next to the qube definitions. For each key there are five files: the
-private key `.key`, the certificate as `.crt` (PEM) and `.cer` (DER), the
-EFI signature list `.esl`, and the signed variable write `.auth`.
-**Back the directory up**, somewhere other than this machine. Without
-`PK.key` the keys can only be changed by clearing them in the firmware
-setup. Without `db.key` nothing new can be signed.
+The keys live in `/usr/local/etc/juanitos/secureboot/`, with mode 700. Each key has a private key, certificates, and the files the firmware needs.
+
+**Back up that directory, somewhere other than this machine.** Without `PK.key`, the keys can only be changed by clearing them in the firmware setup. Without `db.key`, nothing new can be signed.
 
 ## Commands
 
 ```sh
-jos secureboot status            # firmware state, keys, signatures on the ESP
-jos secureboot keygen            # make PK, KEK and db (--no-vendor, --force)
-jos secureboot sign-esp          # sign the JuanitOS boot files on /boot/efi
-jos secureboot sign FILE...      # sign any EFI image in place
-jos secureboot enroll            # write db, KEK, PK to a firmware in setup mode
+jos secureboot status          # firmware state, keys, and which boot files are signed
+jos secureboot keygen          # make PK, KEK and db (--no-vendor, --force)
+jos secureboot sign-esp        # sign the JuanitOS boot files on the EFI partition
+jos secureboot sign FILE...    # sign any EFI program in place
+jos secureboot enroll          # write the keys to a firmware in setup mode
 ```
 
-- `status` reads the firmware's `SecureBoot` and `SetupMode` flags. It
-  says whether the keys exist, and who signed each JuanitOS file on the
-  ESP: the JuanitOS key, someone else, or nobody. `--esp PATH` points it
-  at another mount.
-- `keygen` saves the firmware's current KEK and db as
-  `vendor-KEK.esl` and `vendor-db.esl` and keeps their entries enrolled
-  next to yours. The option ROMs of many graphics and network cards are
-  signed by the vendor's keys and do not run without them, and then the
-  screen stays black. `--no-vendor` trusts your keys only. `--force`
-  replaces existing keys, and whatever they enrolled stops working.
-- `sign-esp` signs `EFI/BOOT/BOOTX64.EFI`, `EFI/JUANITOS/BOOTX64.EFI` (on
-  an ESP shared with other systems) and `EFI/FREEBSD/LOADER.EFI`. It
-  signs only those that are the installed `/boot/jos-boot.efi` or
-  `/boot/loader.efi`, signed or not. Another system's file at one of
-  those paths is reported and left alone. It also copies the public halves
-  (`.auth`, `.cer`, `.esl`) to `EFI/JUANITOS/keys/` on the ESP.
-- `sign` replaces any existing signature. The signed image is written
-  beside the file first, so a full disk leaves the old one in place.
-- `enroll` refuses unless the firmware is in setup mode. It writes db,
-  then KEK, then PK, and the PK write ends setup mode.
+- **`keygen`** saves the firmware's own keys next to yours, so the vendor's option ROMs keep working. Many graphics and network cards need them, and without them the screen stays black. `--no-vendor` trusts only your keys. `--force` replaces existing keys, and anything they had enrolled stops working.
+- **`sign-esp`** signs only the boot files that are the installed system's own. Another system's file at the same path is reported and left alone.
+- **`sign`** replaces any existing signature. The new image is written beside the old one first, so a full disk does not lose it.
+- **`enroll`** refuses unless the firmware is in setup mode.
 
 ## Turning it on
 
-1. `jos secureboot keygen` while Secure Boot is still off, so that the
-   firmware's own lists can be read and saved.
+1. `jos secureboot keygen`, while Secure Boot is still off.
 2. `jos secureboot sign-esp`.
-3. In the firmware setup, clear the Platform Key (often "Reset to Setup
-   Mode" or "Delete all Secure Boot keys"). The firmware is then in
-   setup mode, and `jos secureboot status` says so.
-4. `jos secureboot enroll`. If it fails, use the firmware's own key
-   management instead: import `db.auth`, `KEK.auth` and `PK.auth` (or the
-   `.cer`/`.esl` files, whichever it takes) from `EFI/JUANITOS/keys` on
-   the ESP, in that order.
-5. Turn Secure Boot on, and reboot. `jos secureboot status` should show
-   `Secure Boot: enabled`.
+3. In the firmware setup, clear the Platform Key. The option is often called "Reset to Setup Mode" or "Delete all Secure Boot keys".
+4. `jos secureboot enroll`. If that fails, use the firmware's own key menu. Import the files from `EFI/JUANITOS/keys` on the EFI partition, in this order: `db`, `KEK`, `PK`.
+5. Turn Secure Boot on and reboot. `jos secureboot status` should report `Secure Boot: enabled`.
 
-To go back, turn Secure Boot off, or restore the factory keys in the
-firmware setup.
+To go back, turn Secure Boot off, or restore the factory keys in the firmware setup.
 
 ## After an update
 
-`sign-esp` must run again whenever new boot files are copied to the
-ESP, after a `freebsd-update` or `pkg` update of the loader, or a new
-`jos-boot.efi`. An unsigned loader is refused: `jos-boot` prints
-`loading \EFI\FREEBSD\LOADER.EFI: ... ACCESS_DENIED` (or
-`SECURITY_VIOLATION`) and the machine does not boot. If that happens,
-turn Secure Boot off, boot, run `sign-esp`, and turn it back on.
+Run `jos secureboot sign-esp` again whenever the boot files change: after a FreeBSD update of the loader, or a new `jos-boot.efi`. An unsigned loader is refused, and the machine will not boot. If that happens, turn Secure Boot off, boot, sign again, and turn it back on.
 
 ## Limits
 
-- **The chain stops at the loader.** The firmware checks `jos-boot.efi`
-  and `jos-boot` asks the firmware to load `loader.efi`, so it is checked
-  too. FreeBSD's loader does not verify the kernel or its modules.
-  Secure Boot here keeps a foreign bootloader off the machine. It does
-  not prove the kernel is the one you installed.
-- **dbx is left alone**, so the firmware's revocation list stays as it
-  is.
-- **Other systems on a shared ESP** are never signed. With `--no-vendor`
-  their vendor-signed loaders (shim, Windows Boot Manager) stop booting.
-  With the vendor keys kept, they keep working.
-- **Hardware:** `enroll` and the `efivar` calls it makes (`-p -b -N -n`
-  to read, `-w -t 0x27 -n ... -f` to write a time-based authenticated
-  variable) have not run on real firmware yet. The firmware's own
-  import menu is the fallback.
-- The 32-bit loader for old Intel Macs (`EFI/BOOT/BOOTIA32.EFI`) is not
-  signed. That firmware has no Secure Boot.
+- **The chain stops at the loader.** The firmware checks the pre-loader, and the pre-loader checks FreeBSD's loader. Neither checks the kernel. Secure Boot here keeps foreign bootloaders off the machine. It does not prove the kernel is the one you installed.
+- **The firmware's revocation list (dbx) is left alone.**
+- **Other systems on a shared EFI partition** are never signed. Without the vendor keys, their own signed loaders (such as Windows Boot Manager or Linux shim) stop booting. With `--no-vendor` they stop too. Keeping the vendor keys avoids that.
+- **Real firmware is untested.** Enrolling the keys has only been run against a fake `efivar`. The firmware's own key menu is the fallback.
+- The 32-bit loader for old Intel Macs is not signed. Those machines have no Secure Boot.
 
 ## Testing under QEMU
 
@@ -109,23 +60,12 @@ turn Secure Boot off, boot, run `sign-esp`, and turn it back on.
 cargo run -p jos-release -- secureboot-test
 ```
 
-The test boots a Secure Boot build of OVMF (found under
-`/usr/share/edk2` or `/usr/share/OVMF`, or given with `--firmware` and
-`--vars`) three times from a small ESP made with mtools. It uses the
-`jos-boot.efi` that `bins` built, or `--boot-efi`, and keeps its
-output in `release/out/secureboot` (`--out`).
+This boots a Secure Boot build of OVMF three times, with a small EFI partition in three states:
 
-| Case | ESP | Must show |
-|------|-----|-----------|
-| `signed` | signed pre-loader, signed loader | the chain-load, twice |
-| `unsigned-loader` | signed pre-loader, unsigned loader | `jos-boot` refused it, `ACCESS_DENIED` or `SECURITY_VIOLATION` |
-| `unsigned-boot` | unsigned pre-loader | the firmware's `Access Denied` or `Security Violation` |
+| Case              | Boot files                              | Expected result                                  |
+|-------------------|-----------------------------------------|--------------------------------------------------|
+| `signed`          | signed pre-loader, signed loader        | the loader runs                                  |
+| `unsigned-loader` | signed pre-loader, unsigned loader      | the pre-loader refuses the loader (access denied) |
+| `unsigned-boot`   | unsigned pre-loader                     | the firmware refuses the pre-loader              |
 
-The machine has no screen, so `jos-boot` reports on the serial port. A
-signed `jos-boot.efi` stands in for `loader.efi`, which is why the chain
-shows up twice. The keys are made and the images signed by the same
-code as `jos secureboot`. Only the enrollment differs: the signature
-lists are written straight into a copy of OVMF's variable store, which
-is what the firmware's own menu would leave there. A run on QEMU/KVM
-passes all three cases, which proves the signatures, the key hierarchy
-and the refusals. It does not exercise `enroll`.
+This test proves the signatures and the key setup. It does not test `enroll`.
