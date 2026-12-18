@@ -17,6 +17,9 @@
 //!   arithmetic, EPT and NPT entries) and the guest's address space;
 //! - [`seg`]: the state a guest's CPU starts in (real mode for a boot
 //!   sector, flat protected mode for Linux);
+//! - [`walk`] and [`mmio`]: the guest's page tables walked in software,
+//!   and the instructions that touch device memory decoded, so those
+//!   accesses can be emulated;
 //! - [`linux`]: Linux's x86 boot protocol (bzImage header, zero page,
 //!   e820 map, where the kernel, command line and initrd go);
 //! - the guest's platform, the legacy PC devices every x86 kernel
@@ -47,6 +50,7 @@ pub mod decode;
 pub mod guest_io;
 pub mod layout;
 pub mod linux;
+pub mod mmio;
 pub mod msr;
 pub mod pic;
 pub mod pit;
@@ -55,6 +59,7 @@ pub mod rtc;
 pub mod seg;
 pub mod stats;
 pub mod uart;
+pub mod walk;
 
 /// The CPU vendor, from CPUID leaf 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

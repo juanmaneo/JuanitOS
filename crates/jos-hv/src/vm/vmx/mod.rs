@@ -30,8 +30,10 @@ use alloc::vec::Vec;
 use jos_hv::ctrl;
 use jos_hv::decode::{self, CrAccess, CrAccessKind, IoAccess};
 use jos_hv::layout;
+use jos_hv::mmio::Mode;
 use jos_hv::msr;
 use jos_hv::seg::{Segment, StartState};
+use jos_hv::walk::Paging;
 
 use self::vmcs::*;
 use crate::arch::gdt;
@@ -47,6 +49,15 @@ const RFLAGS_IF: u64 = 1 << 9;
 const BLOCKING_STI_MOV_SS: u64 = 0b11;
 /// The power-on PAT: WB, WT, UC-, UC, twice.
 const RESET_PAT: u64 = 0x0007_0406_0007_0406;
+/// EPT violation qualification: an instruction fetch; the guest linear
+/// address is valid; the access was to it (not to the guest's paging
+/// structures on the way).
+const EPT_FETCH: u64 = 1 << 2;
+const EPT_LINEAR_VALID: u64 = 1 << 7;
+const EPT_TRANSLATED: u64 = 1 << 8;
+/// CS access rights: long-mode code, 32-bit default size.
+const AR_L: u64 = 1 << 13;
+const AR_DB: u64 = 1 << 14;
 
 /// What the host looks like when the VM is built.
 pub struct HostState {
@@ -152,29 +163,6 @@ fn fit(wanted: u32, cap: u32, true_cap: u32, has_true: bool, what: &str) -> Resu
     let msr = unsafe { cpu::rdmsr(if has_true { true_cap } else { cap }) };
     ctrl::adjust(wanted, msr)
         .map_err(|refused| alloc::format!("{what} controls: the CPU refuses bits {refused:#x}"))
-}
-
-/// General-purpose register `n` in the exit-qualification numbering
-/// (rsp, number 4, is not in the structure).
-fn gpr(regs: &mut GuestRegs, n: u8) -> Option<&mut u64> {
-    Some(match n {
-        0 => &mut regs.rax,
-        1 => &mut regs.rcx,
-        2 => &mut regs.rdx,
-        3 => &mut regs.rbx,
-        5 => &mut regs.rbp,
-        6 => &mut regs.rsi,
-        7 => &mut regs.rdi,
-        8 => &mut regs.r8,
-        9 => &mut regs.r9,
-        10 => &mut regs.r10,
-        11 => &mut regs.r11,
-        12 => &mut regs.r12,
-        13 => &mut regs.r13,
-        14 => &mut regs.r14,
-        15 => &mut regs.r15,
-        _ => return None,
-    })
 }
 
 fn write_segment(seg: &Segment, sel: u64, base: u64, limit: u64, ar: u64) -> Result<(), String> {
@@ -484,14 +472,14 @@ impl VmxVcpu {
     /// Guest register `n` of a `mov` to or from a control register
     /// (register 4 is rsp, which lives in the VMCS).
     fn read_gpr(&mut self, n: u8) -> Result<u64, String> {
-        match gpr(&mut self.regs, n) {
+        match self.regs.slot(n) {
             Some(v) => Ok(*v),
             None => r(GUEST_RSP),
         }
     }
 
     fn write_gpr(&mut self, n: u8, value: u64) -> Result<(), String> {
-        match gpr(&mut self.regs, n) {
+        match self.regs.slot(n) {
             Some(v) => {
                 *v = value;
                 Ok(())
@@ -693,6 +681,14 @@ impl Vcpu for VmxVcpu {
             31 => ExitKind::Msr { write: false },
             32 => ExitKind::Msr { write: true },
             55 => self.xsetbv()?,
+            48 if self.exit_qualification & EPT_FETCH == 0
+                && (self.exit_qualification & EPT_LINEAR_VALID == 0
+                    || self.exit_qualification & EPT_TRANSLATED != 0) =>
+            {
+                ExitKind::Mmio {
+                    gpa: r(GUEST_PHYSICAL_ADDRESS)?,
+                }
+            }
             48 => ExitKind::Unhandled(alloc::format!(
                 "EPT violation at guest-physical {:#x} (qualification {:#x})",
                 r(GUEST_PHYSICAL_ADDRESS)?,
@@ -720,6 +716,46 @@ impl Vcpu for VmxVcpu {
             w(GUEST_INTERRUPTIBILITY, blocking & !BLOCKING_STI_MOV_SS)?;
         }
         Ok(())
+    }
+
+    fn advance(&mut self, len: u64) -> Result<(), String> {
+        self.exit_instruction_len = len;
+        self.skip_instruction()
+    }
+
+    fn rsp(&self) -> u64 {
+        r(GUEST_RSP).unwrap_or(0)
+    }
+
+    fn set_rsp(&mut self, value: u64) -> Result<(), String> {
+        w(GUEST_RSP, value)
+    }
+
+    fn paging(&self) -> Paging {
+        let field = |f: u64| r(f).unwrap_or(0);
+        // The values the CPU translates with (the fixed bits VMX adds
+        // do not change how).
+        Paging {
+            cr0: field(GUEST_CR0),
+            cr3: field(GUEST_CR3),
+            cr4: field(GUEST_CR4),
+            efer: field(GUEST_EFER),
+        }
+    }
+
+    fn code_location(&self) -> (u64, Mode) {
+        let field = |f: u64| r(f).unwrap_or(0);
+        let ar = field(GUEST_CS_AR);
+        let rip = field(GUEST_RIP);
+        if field(GUEST_EFER) & msr::EFER_LMA != 0 && ar & AR_L != 0 {
+            return (rip, Mode::Bits64);
+        }
+        let mode = if field(GUEST_CR0) & msr::CR0_PE != 0 && ar & AR_DB != 0 {
+            Mode::Bits32
+        } else {
+            Mode::Bits16
+        };
+        (field(GUEST_CS_BASE).wrapping_add(rip) & 0xffff_ffff, mode)
     }
 
     fn msr(&mut self, which: u32, write: Option<u64>) -> Result<MsrAccess, String> {

@@ -470,7 +470,7 @@ fn run() -> bool {
         },
         now,
     );
-    let outcome = vm::run_guest(vcpu.as_mut(), &mut stats, &mut platform);
+    let outcome = vm::run_guest(vcpu.as_mut(), &gm, &mut stats, &mut platform);
     let cycles = cpu::rdtsc().wrapping_sub(started);
 
     // 7. The summary.

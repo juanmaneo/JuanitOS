@@ -23,8 +23,10 @@ use alloc::vec::Vec;
 
 use jos_hv::decode::{self, IoAccess};
 use jos_hv::layout::{self, PAGE};
+use jos_hv::mmio::Mode;
 use jos_hv::msr;
 use jos_hv::seg::{Segment, StartState};
+use jos_hv::walk::Paging;
 
 use self::vmcb::*;
 use crate::cpu;
@@ -33,6 +35,14 @@ use crate::vm::{self, Exit, ExitKind, GuestMemory, GuestRegs, Leaf, MsrAccess, V
 
 /// RFLAGS.IF.
 const RFLAGS_IF: u64 = 1 << 9;
+/// Nested page fault EXITINFO1: an instruction fetch; a fault while the
+/// CPU walked the guest's own page tables.
+const NPF_FETCH: u64 = 1 << 4;
+const NPF_IN_WALK: u64 = 1 << 33;
+/// CS attributes in the VMCB's packed form: long-mode code, 32-bit
+/// default size.
+const ATTRIB_L: u16 = 1 << 9;
+const ATTRIB_DB: u16 = 1 << 10;
 
 /// Is AMD-V there and usable? Returns what was found, for the log.
 pub fn probe() -> Result<Vec<String>, String> {
@@ -258,6 +268,9 @@ impl Vcpu for SvmVcpu {
                 write: self.exit_info1 & 1 != 0,
             },
             EXIT_SHUTDOWN => ExitKind::TripleFault,
+            EXIT_NPF if self.exit_info1 & (NPF_FETCH | NPF_IN_WALK) == 0 => ExitKind::Mmio {
+                gpa: self.exit_info2,
+            },
             EXIT_NPF => ExitKind::Unhandled(alloc::format!(
                 "nested page fault at guest-physical {:#x} (error {:#x})",
                 self.exit_info2,
@@ -293,6 +306,47 @@ impl Vcpu for SvmVcpu {
         // instruction.
         self.set_field(INTERRUPT_SHADOW, 0);
         Ok(())
+    }
+
+    fn advance(&mut self, len: u64) -> Result<(), String> {
+        let rip = self.field(RIP).wrapping_add(len);
+        self.set_field(RIP, rip);
+        self.set_field(INTERRUPT_SHADOW, 0);
+        Ok(())
+    }
+
+    fn rsp(&self) -> u64 {
+        self.field(RSP)
+    }
+
+    fn set_rsp(&mut self, value: u64) -> Result<(), String> {
+        self.set_field(RSP, value);
+        Ok(())
+    }
+
+    fn paging(&self) -> Paging {
+        Paging {
+            cr0: self.field(CR0),
+            cr3: self.field(CR3),
+            cr4: self.field(CR4),
+            efer: self.field(EFER),
+        }
+    }
+
+    fn code_location(&self) -> (u64, Mode) {
+        // SAFETY: the VMCB is ours.
+        let attrib = unsafe { read::<u16>(self.vmcb, SEG_CS + SEG_ATTRIB) };
+        let rip = self.field(RIP);
+        if self.field(EFER) & msr::EFER_LMA != 0 && attrib & ATTRIB_L != 0 {
+            return (rip, Mode::Bits64);
+        }
+        let base = self.field(SEG_CS + SEG_BASE);
+        let mode = if self.field(CR0) & msr::CR0_PE != 0 && attrib & ATTRIB_DB != 0 {
+            Mode::Bits32
+        } else {
+            Mode::Bits16
+        };
+        (base.wrapping_add(rip) & 0xffff_ffff, mode)
     }
 
     fn msr(&mut self, which: u32, write: Option<u64>) -> Result<MsrAccess, String> {

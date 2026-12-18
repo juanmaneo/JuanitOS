@@ -16,7 +16,10 @@
 //! | 0xCF9          | reset control                                     |
 //!
 //! Every other port is an empty ISA bus: reads are all ones, writes
-//! vanish (port 0x80, the POST-code and delay port, among them).
+//! vanish (port 0x80, the POST-code and delay port, among them). The
+//! same goes for physical memory above RAM: no device is mapped there,
+//! so a probe (say, of a chipset register the kernel knows from real
+//! hardware) reads all ones, which drivers take for "nothing here".
 
 use alloc::string::String;
 
@@ -231,6 +234,19 @@ impl Platform {
         vector
     }
 
+    /// A load of `size` bytes from device memory at `gpa`.
+    pub fn mmio_read(&mut self, _gpa: u64, size: u8) -> u64 {
+        match size {
+            1 => 0xff,
+            2 => 0xffff,
+            4 => 0xffff_ffff,
+            _ => u64::MAX,
+        }
+    }
+
+    /// A store of `size` bytes of `value` to device memory at `gpa`.
+    pub fn mmio_write(&mut self, _gpa: u64, _size: u8, _value: u64) {}
+
     /// The TSC value at which a device next has something to say.
     pub fn next_event(&self) -> Option<u64> {
         self.pit.next_irq0().map(|ticks| self.clock.tsc_at(ticks))
@@ -392,5 +408,16 @@ mod tests {
         // A 16-bit write spanning a reset port still resets.
         assert_eq!(p.write(0x63, 2, 0xfe00, 0), Effect::Reset);
         assert_eq!(p.acknowledge(), None);
+    }
+
+    #[test]
+    fn empty_device_memory() {
+        let mut p = pc();
+        assert_eq!(p.mmio_read(0xfed8_03c0, 1), 0xff);
+        assert_eq!(p.mmio_read(0xfed8_03c0, 2), 0xffff);
+        assert_eq!(p.mmio_read(0xfed8_03c0, 4), 0xffff_ffff);
+        assert_eq!(p.mmio_read(0xfed8_03c0, 8), u64::MAX);
+        p.mmio_write(0xfed0_0000, 4, 1);
+        assert_eq!(p.mmio_read(0xfed0_0000, 4), 0xffff_ffff);
     }
 }

@@ -7,9 +7,12 @@
 //! The exits are few and the same on both vendors: `cpuid` (answered
 //! from [`jos_hv::cpuid`]), `in`/`out` (the platform's devices),
 //! `rdmsr`/`wrmsr` (the vendor state first, then
-//! [`jos_hv::msr::VirtualMsrs`]), `hlt`, and the host interrupts that
-//! end a run. Mode switches (CR0, EFER, XCR0) are the backends'
-//! business. Anything else stops the guest with its state printed.
+//! [`jos_hv::msr::VirtualMsrs`]), `hlt`, accesses to physical addresses
+//! that are not RAM (the instruction is fetched through the guest's page
+//! tables, decoded by [`jos_hv::mmio`] and emulated against the
+//! platform), and the host interrupts that end a run. Mode switches (CR0,
+//! EFER, XCR0) are the backends' business. Anything else stops the guest
+//! with its state printed.
 //!
 //! Time is the host's TSC. Before every entry the platform catches up
 //! with it, the interrupt its PIC raises is injected (or, if the guest
@@ -27,9 +30,11 @@ use alloc::vec::Vec;
 use jos_hv::cpuid::{guest_view, Regs};
 use jos_hv::decode::IoAccess;
 use jos_hv::layout::{self, PAGE, PAGE_2M};
+use jos_hv::mmio::{self, Access};
 use jos_hv::msr::VirtualMsrs;
 use jos_hv::platform::{Effect, Platform};
 use jos_hv::stats::ExitStats;
+use jos_hv::walk::{self, GuestPhys, Paging};
 
 use crate::arch::timer;
 use crate::cpu;
@@ -58,6 +63,31 @@ pub struct GuestRegs {
     pub r15: u64,
 }
 
+impl GuestRegs {
+    /// Register `n` in the instruction encoding's numbering (0 = rax ...
+    /// 15 = r15); `None` for 4, rsp, which the VMCB or VMCS holds.
+    pub fn slot(&mut self, n: u8) -> Option<&mut u64> {
+        Some(match n {
+            0 => &mut self.rax,
+            1 => &mut self.rcx,
+            2 => &mut self.rdx,
+            3 => &mut self.rbx,
+            5 => &mut self.rbp,
+            6 => &mut self.rsi,
+            7 => &mut self.rdi,
+            8 => &mut self.r8,
+            9 => &mut self.r9,
+            10 => &mut self.r10,
+            11 => &mut self.r11,
+            12 => &mut self.r12,
+            13 => &mut self.r13,
+            14 => &mut self.r14,
+            15 => &mut self.r15,
+            _ => return None,
+        })
+    }
+}
+
 /// Why the guest came back to us.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExitKind {
@@ -66,6 +96,11 @@ pub enum ExitKind {
     Io(IoAccess),
     Msr {
         write: bool,
+    },
+    /// A data access to guest-physical `gpa`, which the second-level
+    /// tables do not map: device memory to emulate.
+    Mmio {
+        gpa: u64,
     },
     /// A host interrupt or NMI arrived; nothing to do for the guest.
     Interrupt,
@@ -108,6 +143,16 @@ pub trait Vcpu {
     fn run(&mut self) -> Result<Exit, String>;
     /// Move the guest past the instruction that caused the last exit.
     fn skip_instruction(&mut self) -> Result<(), String>;
+    /// Move the guest's instruction pointer `len` bytes on (past an
+    /// instruction emulated here, whose length the exit did not tell).
+    fn advance(&mut self, len: u64) -> Result<(), String>;
+    fn rsp(&self) -> u64;
+    fn set_rsp(&mut self, value: u64) -> Result<(), String>;
+    /// What translates the guest's linear addresses.
+    fn paging(&self) -> Paging;
+    /// The linear address of the instruction that exited, and the kind
+    /// of code there.
+    fn code_location(&self) -> (u64, mmio::Mode);
     /// `rdmsr` (`write` is `None`) or `wrmsr` of an MSR whose state the
     /// vendor keeps (EFER, PAT).
     fn msr(&mut self, msr: u32, write: Option<u64>) -> Result<MsrAccess, String>;
@@ -188,11 +233,28 @@ impl GuestMemory {
 
     /// The 8 bytes at `gpa`, if they are inside guest memory.
     pub fn read_u64(&self, gpa: u64) -> Option<u64> {
-        gpa.checked_add(8).filter(|end| *end <= self.size)?;
-        // SAFETY: inside the block, which is ours and identity-mapped;
-        // the guest may change it concurrently only on another CPU, and
-        // it has one.
-        Some(unsafe { core::ptr::read_unaligned((self.host_base + gpa) as *const u64) })
+        let mut b = [0u8; 8];
+        self.read(gpa, &mut b).then(|| u64::from_le_bytes(b))
+    }
+}
+
+impl GuestPhys for GuestMemory {
+    fn read(&self, gpa: u64, buf: &mut [u8]) -> bool {
+        let inside = gpa
+            .checked_add(buf.len() as u64)
+            .is_some_and(|end| end <= self.size);
+        if inside {
+            // SAFETY: inside the block, which is ours and identity-mapped;
+            // only this CPU runs the guest, and it is here.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    (self.host_base + gpa) as *const u8,
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                )
+            };
+        }
+        inside
     }
 }
 
@@ -299,8 +361,74 @@ fn wait_for_interrupt(platform: &mut Platform) -> Result<(), String> {
     }
 }
 
+/// General-purpose register `n` (0 = rax ... 15 = r15) of the guest.
+fn read_gpr(vcpu: &mut dyn Vcpu, n: u8) -> u64 {
+    match vcpu.regs().slot(n) {
+        Some(v) => *v,
+        None => vcpu.rsp(),
+    }
+}
+
+fn write_gpr(vcpu: &mut dyn Vcpu, n: u8, value: u64) -> Result<(), String> {
+    match vcpu.regs().slot(n) {
+        Some(v) => {
+            *v = value;
+            Ok(())
+        }
+        None => vcpu.set_rsp(value),
+    }
+}
+
+/// A load or store to device memory at `gpa`: fetch the instruction,
+/// decode it, let the platform answer, move the guest past it.
+fn handle_mmio(
+    vcpu: &mut dyn Vcpu,
+    gpa: u64,
+    memory: &GuestMemory,
+    platform: &mut Platform,
+) -> Result<(), String> {
+    if gpa < memory.size {
+        return Err(alloc::format!(
+            "guest RAM at {gpa:#x} faulted in the second-level tables"
+        ));
+    }
+    let (linear, mode) = vcpu.code_location();
+    let mut bytes = [0u8; mmio::MAX_LEN];
+    let fetched = walk::read_virtual(memory, &vcpu.paging(), linear, &mut bytes);
+    let insn = mmio::decode(bytes.get(..fetched).unwrap_or(&[]), mode).map_err(|e| {
+        alloc::format!("device memory at {gpa:#x}, accessed by the instruction at {linear:#x}: {e}")
+    })?;
+    match insn.access {
+        Access::Read {
+            dst,
+            size,
+            dst_size,
+            sign,
+        } => {
+            let value = platform.mmio_read(gpa, size);
+            let full = read_gpr(vcpu, dst.index);
+            write_gpr(
+                vcpu,
+                dst.index,
+                mmio::load(full, dst, value, size, dst_size, sign),
+            )?;
+        }
+        Access::WriteReg { src, size } => {
+            let value = mmio::reg_value(read_gpr(vcpu, src.index), src, size);
+            platform.mmio_write(gpa, size, value);
+        }
+        Access::WriteImm { value, size } => platform.mmio_write(gpa, size, value),
+    }
+    vcpu.advance(u64::from(insn.len))
+}
+
 /// Run the guest to its end, printing its console output as it comes.
-pub fn run_guest(vcpu: &mut dyn Vcpu, stats: &mut ExitStats, platform: &mut Platform) -> Outcome {
+pub fn run_guest(
+    vcpu: &mut dyn Vcpu,
+    memory: &GuestMemory,
+    stats: &mut ExitStats,
+    platform: &mut Platform,
+) -> Outcome {
     let mut msrs = VirtualMsrs::new();
     let outcome = loop {
         if let Err(e) = prepare_entry(vcpu, platform) {
@@ -339,6 +467,7 @@ pub fn run_guest(vcpu: &mut dyn Vcpu, stats: &mut ExitStats, platform: &mut Plat
                 Err(e) => Err(e),
             },
             ExitKind::Msr { write } => handle_msr(vcpu, write, &mut msrs),
+            ExitKind::Mmio { gpa } => handle_mmio(vcpu, gpa, memory, platform),
             ExitKind::Interrupt => {
                 // Let the host take it: the IDT acknowledges and counts it.
                 // SAFETY: the kernel's IDT handles every vector.
