@@ -767,7 +767,7 @@ mod tests {
         assert!(rc.1.contains("PROVIDE: jos-login"));
         assert!(rc.1.contains("/var/run/user"));
         assert!(rc.1.contains("/usr/local/bin/jos-greet"));
-        assert!(rc.1.contains(&format!("jos_login_vt:=\"{LOGIN_VT}\"")));
+        assert!(rc.1.contains(&format!("jos_login_vt:={LOGIN_VT}}}")));
         assert!(BINARIES.contains(&"jos-greet"));
         assert!(!GUI_PACKAGES.contains(&"ly"));
         assert!(GUI_PACKAGES.contains(&"cosmic-comp"));
@@ -912,10 +912,8 @@ mod tests {
         assert!(BINARIES.contains(&"jos-firstboot"));
         // The wizard has the login screen's VT before the login screen.
         assert!(RC_D_JOS_FIRSTBOOT.contains("BEFORE: jos-login"));
-        assert!(RC_D_JOS_FIRSTBOOT.contains(&format!("jos_firstboot_vt:=\"{LOGIN_VT}\"")));
-        assert!(
-            RC_D_JOS_FIRSTBOOT.contains(&format!("jos_firstboot_marker:=\"{FIRSTBOOT_MARKER}\""))
-        );
+        assert!(RC_D_JOS_FIRSTBOOT.contains(&format!("jos_firstboot_vt:={LOGIN_VT}}}")));
+        assert!(RC_D_JOS_FIRSTBOOT.contains(&format!("jos_firstboot_marker:={FIRSTBOOT_MARKER}}}")));
         assert_eq!(JOS_SPLASH_BIN, "/usr/local/bin/jos-splash");
         // The live installer ends the splash itself (jos-install's
         // `end_splash`); the picture stays up until then.
