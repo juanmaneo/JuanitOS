@@ -97,6 +97,13 @@ impl FrameMap {
     /// bytes (a power of two, at least a page). Never freed: the kernel
     /// keeps what it takes for as long as it runs.
     pub fn alloc(&mut self, pages: u64, align: u64) -> Option<u64> {
+        self.alloc_below(pages, align, u64::MAX)
+    }
+
+    /// As [`FrameMap::alloc`], but the pages must end at or below
+    /// `limit` (shadow page tables for 32-bit PAE guests need a root
+    /// below 4 GiB). Still the highest region that fits.
+    pub fn alloc_below(&mut self, pages: u64, align: u64, limit: u64) -> Option<u64> {
         let align = align.max(PAGE);
         let bytes = pages.checked_mul(PAGE)?;
         if bytes == 0 {
@@ -107,7 +114,7 @@ impl FrameMap {
             let Some(end) = start.checked_add(bytes) else {
                 continue;
             };
-            if end <= r.end() {
+            if end <= r.end() && end <= limit {
                 let taken = end - r.start;
                 r.start = end;
                 r.len -= taken;
@@ -281,6 +288,23 @@ mod tests {
             });
         }
         assert_eq!(m.free(), u64::MAX);
+    }
+
+    #[test]
+    fn frame_map_allocates_below_a_limit() {
+        let mut m = FrameMap::new();
+        m.add(Region {
+            start: 0x10_0000,
+            len: 0x10_0000,
+        });
+        m.add(Region {
+            start: 0x1_0000_0000,
+            len: 0x5000,
+        });
+        assert_eq!(m.alloc_below(2, PAGE, 0x1_0000_0000), Some(0x10_0000));
+        assert_eq!(m.alloc_below(1, PAGE, 0x10_3000), Some(0x10_2000));
+        assert_eq!(m.alloc_below(1, PAGE, 0x10_3000), None);
+        assert_eq!(m.alloc(1, PAGE), Some(0x1_0000_0000));
     }
 
     #[test]

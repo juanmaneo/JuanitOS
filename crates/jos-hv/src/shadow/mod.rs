@@ -231,6 +231,11 @@ impl Shadow {
         self.paging() && self.guest.efer & EFER_LMA != 0
     }
 
+    /// The PAE root, which the CPU needs below 4 GiB.
+    pub fn pae_root(&self) -> u64 {
+        self.pdpt
+    }
+
     /// The CR3 the CPU runs with.
     pub fn root(&self) -> u64 {
         if self.long_mode() {
@@ -666,6 +671,31 @@ impl Shadow {
     }
 }
 
+/// What a page fault the guest's tables explain becomes, given the
+/// exception whose delivery it interrupted (SDM vol. 3 table 6-5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reflect {
+    PageFault,
+    /// A page fault while delivering a page fault.
+    DoubleFault,
+    /// Any fault while delivering a double fault.
+    Shutdown,
+}
+
+pub const VECTOR_DF: u8 = 8;
+pub const VECTOR_PF: u8 = 14;
+
+/// How to deliver a reflected page fault that interrupted the delivery
+/// of exception `interrupted` (`None`: no exception, or an interrupt,
+/// which the page fault simply replaces, as on hardware).
+pub fn reflect(interrupted: Option<u8>) -> Reflect {
+    match interrupted {
+        Some(VECTOR_PF) => Reflect::DoubleFault,
+        Some(VECTOR_DF) => Reflect::Shutdown,
+        _ => Reflect::PageFault,
+    }
+}
+
 /// The table or page an entry points to, if it is present.
 fn present(entry: u64) -> Option<u64> {
     (entry & P != 0).then_some(entry & ADDR)
@@ -813,6 +843,7 @@ mod tests {
         let mut t = Pool::new(6);
         let s = shadow(&mut t, Paging::default());
         assert_eq!(s.root(), s.pdpt);
+        assert_eq!(s.pae_root(), s.pdpt);
         assert!(!s.long_mode());
         for (i, pd) in s.pds.iter().enumerate() {
             assert_eq!(t.read(s.pdpt, i), pd | P);
@@ -834,6 +865,14 @@ mod tests {
         assert_eq!(Page(1).and(Page(1)), Page(1));
         assert_eq!(Page(1).and(Page(2)), All);
         assert_eq!(All.and(Page(2)), All);
+    }
+
+    #[test]
+    fn reflected_faults() {
+        assert_eq!(reflect(None), Reflect::PageFault);
+        assert_eq!(reflect(Some(13)), Reflect::PageFault);
+        assert_eq!(reflect(Some(VECTOR_PF)), Reflect::DoubleFault);
+        assert_eq!(reflect(Some(VECTOR_DF)), Reflect::Shutdown);
     }
 
     #[test]

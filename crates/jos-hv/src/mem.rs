@@ -41,12 +41,14 @@ impl PhysMemory {
     }
 
     /// A pool of its own for another processor: `bytes` of contiguous
-    /// frames taken from this one.
+    /// frames taken from this one, below 4 GiB if possible (a 32-bit
+    /// guest's shadow page tables are rooted there).
     pub fn carve(&mut self, bytes: u64) -> Result<Self, &'static str> {
         let pages = bytes.div_ceil(PAGE);
         let start = self
             .map
-            .alloc(pages, PAGE)
+            .alloc_below(pages, PAGE, 4 * GIB)
+            .or_else(|| self.map.alloc(pages, PAGE))
             .ok_or("out of physical memory")?;
         let mut map = FrameMap::new();
         map.add(Region {
