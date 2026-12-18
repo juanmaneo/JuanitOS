@@ -13,6 +13,8 @@
 #   tools/uefi-test.sh hv              # jos-hv.efi: the hypervisor kernel runs its built-in
 #                                      # guest (needs KVM: VT-x/AMD-V cannot be emulated)
 #   tools/uefi-test.sh hv-shot         # same without the exit device, to capture the screen
+#   tools/uefi-test.sh hv-guest        # jos-hv with tools/hv-guest.asm as EFI/JUANITOS/GUEST.BIN
+#   tools/uefi-test.sh boot-hv         # jos-boot's menu -> "Hypervisor kernel" -> jos-hv
 #   tools/uefi-test.sh build           # just (re)build the .efi files and images
 #
 # Everything lands in $JOS_WORK/uefi-test/ (JOS_WORK defaults to
@@ -35,19 +37,15 @@ for f in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd \
 	[ -f "$f" ] && { ovmf="$f"; break; }
 done
 [ -n "$ovmf" ] || { echo "OVMF not found (apt install ovmf)"; exit 1; }
+# Debian: OVMF_VARS_4M.fd; Arch: OVMF_VARS.4m.fd; Fedora: OVMF_VARS.fd.
+vars_template=""
+for f in OVMF_VARS_4M.fd OVMF_VARS.4m.fd OVMF_VARS.fd; do
+	[ -f "$(dirname "$ovmf")/$f" ] && { vars_template=$(dirname "$ovmf")/$f; break; }
+done
+[ -n "$vars_template" ] || { echo "OVMF_VARS not found next to $ovmf"; exit 1; }
 vars="$out/OVMF_VARS.fd"
-if [ ! -f "$vars" ]; then
-	# Debian: OVMF_VARS_4M.fd; Arch: OVMF_VARS.4m.fd; Fedora: OVMF_VARS.fd.
-	v=""
-	for f in OVMF_VARS_4M.fd OVMF_VARS.4m.fd OVMF_VARS.fd; do
-		[ -f "$(dirname "$ovmf")/$f" ] && { v=$(dirname "$ovmf")/$f; break; }
-	done
-	[ -n "$v" ] || { echo "OVMF_VARS not found next to $ovmf"; exit 1; }
-	cp "$v" "$vars"
-fi
+[ -f "$vars" ] || cp "$vars_template" "$vars"
 
-accel="-accel tcg"
-[ -w /dev/kvm ] && accel="-accel kvm -cpu host"
 
 build() {
 	for c in jos-boot jos-firewall jos-hv; do
@@ -74,8 +72,17 @@ fat_image() {
 	done
 }
 
+# monitor <command>: one command to the running QEMU's monitor.
+monitor() {
+	printf '%s\n' "$1" | socat -T2 - TCP:127.0.0.1:$monport >/dev/null 2>&1 || \
+		printf '%s\n' "$1" | nc -w1 127.0.0.1 $monport >/dev/null 2>&1 || true
+}
+
 # run <name> <seconds> <qemu args...>; set RUN_CLIENT to a command that is
 # started 8 s after QEMU and whose exit status becomes the run's result.
+# RUN_KEYS is a list of <second>:<key>[,<key>...] typed on the keyboard at
+# that second (QEMU sendkey names). RUN_MEM is the RAM size (256 MB),
+# RUN_SMP the number of CPUs (1).
 # QEMU's own exit status (isa-debug-exit) is left in $qemu_status.
 run() {
 	name=$1; secs=$2; shift 2
@@ -87,12 +94,16 @@ run() {
 	# sandboxes altogether.
 	monport=$((40000 + $$ % 20000))
 	rm -f "$log"
-	display="-display none"
-	[ "${DISPLAY_QEMU:-}" = 1 ] && display=""
-	qemu-system-x86_64 $accel -m 256 -machine q35 \
+	[ "${DISPLAY_QEMU:-}" = 1 ] || set -- -display none "$@"
+	if [ -w /dev/kvm ]; then
+		set -- -accel kvm -cpu host "$@"
+	else
+		set -- -accel tcg "$@"
+	fi
+	qemu-system-x86_64 -m "${RUN_MEM:-256}" -smp "${RUN_SMP:-1}" -machine q35 \
 		-drive if=pflash,format=raw,readonly=on,file="$ovmf" \
 		-drive if=pflash,format=raw,file="$vars" \
-		-serial file:"$log" $display -vga std \
+		-serial file:"$log" -vga std \
 		-monitor tcp:127.0.0.1:$monport,server,nowait \
 		-no-reboot "$@" &
 	pid=$!
@@ -103,18 +114,22 @@ run() {
 			echo "--- $name: client ---"
 			sh -c "$RUN_CLIENT" || client_status=$?
 		fi
+		for spec in ${RUN_KEYS:-}; do
+			[ "${spec%%:*}" -eq $i ] || continue
+			for key in $(echo "${spec#*:}" | tr ',' ' '); do
+				monitor "sendkey $key"
+				sleep 0.2
+			done
+		done
 		if [ $((i % 2)) -eq 0 ]; then
-			printf 'screendump %s/%s-%02d.ppm\n' "$out" "$name" "$i" | \
-				socat -T2 - TCP:127.0.0.1:$monport >/dev/null 2>&1 || \
-			printf 'screendump %s/%s-%02d.ppm\n' "$out" "$name" "$i" | \
-				nc -w1 127.0.0.1 $monport >/dev/null 2>&1 || true
+			monitor "$(printf 'screendump %s/%s-%02d.ppm' "$out" "$name" "$i")"
 		fi
 	done
 	kill $pid 2>/dev/null || true
 	wait $pid || qemu_status=$?
 	echo "--- $name: serial log ---"
 	cat "$log" 2>/dev/null || true
-	ls "$out"/"$name"-*.ppm 2>/dev/null | tail -3
+	find "$out" -maxdepth 1 -name "$name-*.ppm" | sort | tail -3
 	return $client_status
 }
 
@@ -175,6 +190,39 @@ hv-shot)
 	[ -f "$uefi/jos-hv.efi" ] || build
 	fat_image "$out/hv.img" 4 "$uefi/jos-hv.efi=EFI/BOOT/BOOTX64.EFI"
 	run hv-shot 12 -drive format=raw,file="$out/hv.img" ;;
+hv-guest)
+	[ -w /dev/kvm ] || { echo "hv-guest needs KVM (/dev/kvm)"; exit 1; }
+	[ -f "$uefi/jos-hv.efi" ] || build
+	nasm -f bin -o "$out/GUEST.BIN" "$here/tools/hv-guest.asm"
+	fat_image "$out/hv-guest.img" 4 \
+		"$uefi/jos-hv.efi=EFI/BOOT/BOOTX64.EFI" \
+		"$out/GUEST.BIN=EFI/JUANITOS/GUEST.BIN"
+	run hv-guest 30 -drive format=raw,file="$out/hv-guest.img" \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04
+	[ "$qemu_status" -eq 33 ] || { echo "hv-guest: kernel reported failure (qemu exit $qemu_status)"; exit 1; }
+	grep -q 'guest> GUEST.BIN from the boot volume says hello' "$log" || \
+		{ echo "hv-guest: GUEST.BIN did not run"; exit 1; }
+	echo "hv-guest: GUEST.BIN ran and halted" ;;
+boot-hv)
+	[ -w /dev/kvm ] || { echo "boot-hv needs KVM (/dev/kvm)"; exit 1; }
+	[ -f "$uefi/jos-boot.efi" ] && [ -f "$uefi/jos-hv.efi" ] || build
+	fat_image "$out/boot-hv.img" 8 \
+		"$uefi/jos-boot.efi=EFI/BOOT/BOOTX64.EFI" \
+		"$uefi/jos-hv.efi=EFI/JUANITOS/JOS-HV.EFI"
+	# Fresh variables: a boot left pending by another run would make the
+	# menu open on "Boot verbose" instead of the first entry.
+	vars="$out/boot-hv-vars.fd"
+	cp "$vars_template" "$vars"
+	# Any key but Enter during the countdown opens the menu (space does
+	# nothing once it is open); Up twice from the first entry wraps to the
+	# fifth, "Hypervisor kernel (preview)".
+	RUN_KEYS="1:spc 2:spc 3:spc 4:spc 5:spc 6:spc 7:spc 8:spc 9:spc 10:spc 11:up,up,ret" \
+	run boot-hv 40 -drive format=raw,file="$out/boot-hv.img" \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04
+	[ "$qemu_status" -eq 33 ] || { echo "boot-hv: kernel reported failure (qemu exit $qemu_status)"; exit 1; }
+	grep -q 'guest> Hello from a real-mode guest' "$log" || \
+		{ echo "boot-hv: the guest did not run"; exit 1; }
+	echo "boot-hv: jos-boot chain-loaded jos-hv and the guest halted" ;;
 *)
-	sed -n 2,17p "$0"; exit 2 ;;
+	sed -n 2,19p "$0"; exit 2 ;;
 esac
