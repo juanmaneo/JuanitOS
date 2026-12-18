@@ -51,12 +51,15 @@ pub const ENTRY_CONTROLS: u64 = 0x4012;
 pub const ENTRY_MSR_LOAD_COUNT: u64 = 0x4014;
 pub const ENTRY_INTERRUPTION_INFO: u64 = 0x4016;
 pub const ENTRY_EXCEPTION_ERROR_CODE: u64 = 0x4018;
+pub const ENTRY_INSTRUCTION_LEN: u64 = 0x401a;
 pub const PROC_BASED_CONTROLS2: u64 = 0x401e;
 
 // 32-bit read-only fields.
 pub const VM_INSTRUCTION_ERROR: u64 = 0x4400;
 pub const EXIT_REASON: u64 = 0x4402;
 pub const EXIT_INTERRUPTION_INFO: u64 = 0x4404;
+pub const IDT_VECTORING_INFO: u64 = 0x4408;
+pub const IDT_VECTORING_ERROR_CODE: u64 = 0x440a;
 pub const EXIT_INSTRUCTION_LEN: u64 = 0x440c;
 
 // 32-bit guest fields.
@@ -156,6 +159,7 @@ pub const IA32_SYSENTER_EIP: u32 = 0x176;
 // Control bits.
 pub const PIN_EXTERNAL_INTERRUPT_EXITING: u32 = 1 << 0;
 pub const PIN_NMI_EXITING: u32 = 1 << 3;
+pub const PROC_INTERRUPT_WINDOW_EXITING: u32 = 1 << 2;
 pub const PROC_HLT_EXITING: u32 = 1 << 7;
 pub const PROC_UNCONDITIONAL_IO_EXITING: u32 = 1 << 24;
 pub const PROC_USE_MSR_BITMAPS: u32 = 1 << 28;
@@ -172,9 +176,12 @@ pub const ENTRY_IA32E_MODE: u32 = 1 << 9;
 pub const ENTRY_LOAD_PAT: u32 = 1 << 14;
 pub const ENTRY_LOAD_EFER: u32 = 1 << 15;
 
-/// VM-entry interruption information: hardware exception, error code
-/// valid, valid.
+/// VM-entry interruption information: external interrupt or hardware
+/// exception, error code valid, valid. The IDT-vectoring information
+/// of an exit has the same layout plus bit 12, which entry refuses.
+pub const INTR_TYPE_EXTERNAL: u64 = 0;
 pub const INTR_TYPE_HW_EXCEPTION: u64 = 3 << 8;
+pub const INTR_VECTORING_RESERVED: u64 = 1 << 12;
 pub const INTR_ERROR_VALID: u64 = 1 << 11;
 pub const INTR_VALID: u64 = 1 << 31;
 
@@ -186,6 +193,8 @@ pub const CR4_VMXE: u64 = 1 << 13;
 /// IA32_VMX_EPT_VPID_CAP: 4-level walk, write-back, INVEPT, all-context INVEPT.
 pub const EPT_CAP_WALK_4: u64 = 1 << 6;
 pub const EPT_CAP_WB: u64 = 1 << 14;
+/// EPT page-directory entries may map 2 MiB pages.
+pub const EPT_CAP_2M: u64 = 1 << 16;
 pub const EPT_CAP_INVEPT: u64 = 1 << 20;
 pub const EPT_CAP_INVEPT_ALL: u64 = 1 << 26;
 

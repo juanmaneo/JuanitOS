@@ -41,16 +41,13 @@ pub fn fixed_cr(current: u64, fixed0: u64, fixed1: u64) -> u64 {
     (current | fixed0) & fixed1
 }
 
-/// The guest's CR0 for a real-mode start with the unrestricted-guest
-/// control: the fixed bits apply except PE and PG, which it may clear.
-pub fn guest_real_mode_cr0(fixed0: u64, fixed1: u64) -> u64 {
+/// The CR0 the CPU runs a guest with when the guest asked for `cr0`,
+/// under the unrestricted-guest control: the fixed bits apply (NE, say)
+/// except PE and PG, which the guest may clear.
+pub fn guest_cr0(cr0: u64, fixed0: u64, fixed1: u64) -> u64 {
     const PE: u64 = 1;
     const PG: u64 = 1 << 31;
-    const ET: u64 = 1 << 4;
-    const NE: u64 = 1 << 5;
-    // Reset value is 0x6000_0010 (CD, NW, ET); NE must be 1 in VMX.
-    let reset = 0x6000_0000 | ET | NE;
-    fixed_cr(reset, fixed0 & !(PE | PG), fixed1)
+    fixed_cr(cr0, fixed0 & !(PE | PG), fixed1)
 }
 
 #[cfg(test)]
@@ -91,9 +88,11 @@ mod tests {
         let fixed1 = 0xffff_ffff;
         assert_eq!(fixed_cr(0x10, fixed0, fixed1), 0x8000_0031);
         // Real-mode guest: PE and PG stay clear, NE set, CD/NW/ET kept.
-        let cr0 = guest_real_mode_cr0(fixed0, fixed1);
+        let cr0 = guest_cr0(0x6000_0010, fixed0, fixed1);
         assert_eq!(cr0 & 1, 0);
         assert_eq!(cr0 & (1 << 31), 0);
         assert_eq!(cr0, 0x6000_0030);
+        // Protected mode keeps the guest's PE.
+        assert_eq!(guest_cr0(0x11, fixed0, fixed1), 0x31);
     }
 }

@@ -168,6 +168,11 @@ pub fn ept_leaf_4k(phys: u64) -> u64 {
     (phys & ADDR_MASK) | EPT_RWX | EPT_WB
 }
 
+/// An EPT 2 MiB leaf (a page-directory entry with bit 7 set).
+pub fn ept_leaf_2m(phys: u64) -> u64 {
+    (phys & ADDR_MASK & !(PAGE_2M - 1)) | EPT_RWX | EPT_WB | HUGE
+}
+
 /// The EPT pointer: PML4 address, four-level walk (3 = length minus one),
 /// write-back paging structures.
 pub fn eptp(pml4_phys: u64) -> u64 {
@@ -180,9 +185,9 @@ pub fn npt_table_entry(phys: u64) -> u64 {
     (phys & ADDR_MASK) | PRESENT | WRITE | USER
 }
 
-/// A nested page-table 4 KiB leaf.
-pub fn npt_leaf_4k(phys: u64) -> u64 {
-    (phys & ADDR_MASK) | PRESENT | WRITE | USER
+/// A nested page-table 2 MiB leaf.
+pub fn npt_leaf_2m(phys: u64) -> u64 {
+    (phys & ADDR_MASK & !(PAGE_2M - 1)) | PRESENT | WRITE | USER | HUGE
 }
 
 /// The physical address an entry points at.
@@ -260,9 +265,10 @@ mod tests {
         assert_eq!(host_leaf_2m(0x40_1234), 0x40_0083);
         assert_eq!(ept_table_entry(0x5000), 0x5007);
         assert_eq!(ept_leaf_4k(0x6000), 0x6037);
+        assert_eq!(ept_leaf_2m(0x40_1000), 0x40_00b7);
         assert_eq!(eptp(0x7000), 0x701e);
         assert_eq!(npt_table_entry(0x8000), 0x8007);
-        assert_eq!(npt_leaf_4k(0x9000), 0x9007);
+        assert_eq!(npt_leaf_2m(0x60_9000), 0x60_0087);
         assert_eq!(entry_addr(0x9007), 0x9000);
     }
 }

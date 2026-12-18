@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! The interrupt descriptor table. Exceptions (vectors 0..32) print the
 //! register state and halt: a fault in the hypervisor is fatal, and the
-//! dump is what debugging it starts from. Hardware interrupts (32..256)
-//! are acknowledged and ignored; they only ever arrive when a VM exit
-//! lets one through (see [`crate::vm`]).
+//! dump is what debugging it starts from. The host timer's vector goes
+//! to [`super::timer`]; other hardware interrupts are acknowledged,
+//! counted and ignored. Interrupts only arrive where the kernel lets
+//! them in: after a VM exit (see [`crate::vm`]) or in a timer sleep.
 //!
 //! Every vector has a 16-byte stub in `isr_stubs`: push an error code if
 //! the CPU did not, then `call` the common entry, which saves the
@@ -57,6 +58,9 @@ global_asm!(
     "  .endif",
     "  call isr_common",
     ".endm",
+    // The label itself must be aligned: the IDT and `Frame::vector`
+    // count from it in 16-byte steps.
+    ".balign 16",
     ".globl isr_stubs",
     "isr_stubs:",
     ".set v, 0",
@@ -202,6 +206,13 @@ impl Frame {
 
 extern "sysv64" fn dispatch(frame: &Frame) {
     let vector = frame.vector();
+    if vector == u64::from(super::timer::VECTOR) {
+        super::timer::fired();
+        return;
+    }
+    if vector == u64::from(super::timer::SPURIOUS) {
+        return;
+    }
     if vector >= 32 {
         // SAFETY: as in `stray_interrupts`; this runs with IF clear.
         unsafe {

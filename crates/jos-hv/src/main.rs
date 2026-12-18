@@ -6,19 +6,28 @@
 //! extensions (Intel VT-x with EPT, or AMD-V with nested paging), and
 //! runs a guest from the reset state, servicing its exits itself. It is
 //! the seed of a type-1 hypervisor in Rust that will one day run FreeBSD
-//! and the qubes the way bhyve does today; for now the guest is a small
-//! real-mode program (or `\EFI\JUANITOS\GUEST.BIN` from the boot volume)
-//! and the kernel reports what happened on the screen and the serial
-//! port, then resets the machine.
+//! and the qubes the way bhyve does today.
+//!
+//! The guest is, in order of preference, from the boot volume:
+//!
+//! - a Linux kernel, `\EFI\JUANITOS\GUEST\VMLINUZ`, with an optional
+//!   `INITRD` and `CMDLINE` (extra arguments) next to it, booted through
+//!   the x86 boot protocol on a PC of [`jos_hv::platform`] devices;
+//! - a flat binary for 0000:7C00, `\EFI\JUANITOS\GUEST.BIN`;
+//! - the built-in real-to-long-mode guest of [`vm::guest`].
+//!
+//! The kernel relays the guest's console, reports how it ended on the
+//! screen and the serial port, then resets the machine.
 //!
 //! Boot order:
 //!
 //! 1. heap, serial port, frame buffer (via the firmware, while it lasts);
 //! 2. the CPU is identified and the extensions probed, so a machine
 //!    that cannot run guests says so before anything irreversible;
-//! 3. the guest image is read from the boot volume if there is one;
+//! 3. the guest is read from the boot volume, the TSC is measured
+//!    against the firmware's stall and the date read from its clock;
 //! 4. boot services end; from here the firmware is gone;
-//! 5. interrupts off and masked, our GDT/TSS, IDT and page tables;
+//! 5. interrupts off and masked, our GDT/TSS, IDT, timer, page tables;
 //! 6. the VM is built and run; its console lines are relayed;
 //! 7. the summary, then a reset (QEMU is asked to exit instead).
 
@@ -38,7 +47,13 @@ mod vm;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use jos_hv::layout::{self, GUEST_IMAGE_MAX, GUEST_LOAD_ADDR, GUEST_MEM_BYTES};
+use jos_hv::layout::{
+    self, GUEST_ENTRY_IP, GUEST_IMAGE_MAX, GUEST_LOAD_ADDR, GUEST_MEM_BYTES, GUEST_STACK_SP,
+};
+use jos_hv::linux::{self, Kernel};
+use jos_hv::platform::{Clock, Platform};
+use jos_hv::rtc::DateTime;
+use jos_hv::seg::StartState;
 use jos_hv::stats::ExitStats;
 use jos_hv::Vendor;
 use uefi::boot::{self, MemoryType, OpenProtocolAttributes, OpenProtocolParams};
@@ -49,10 +64,22 @@ use uefi::runtime::{self, ResetType};
 use uefi::{CStr16, Status};
 
 use crate::fb::{FbConsole, PixelLayout};
-use crate::vm::{Outcome, Vcpu};
+use crate::mem::PhysMemory;
+use crate::vm::{GuestMemory, Outcome, Vcpu};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const GUEST_FILE: &CStr16 = uefi::cstr16!("\\EFI\\JUANITOS\\GUEST.BIN");
+const LINUX_KERNEL: &CStr16 = uefi::cstr16!("\\EFI\\JUANITOS\\GUEST\\VMLINUZ");
+const LINUX_INITRD: &CStr16 = uefi::cstr16!("\\EFI\\JUANITOS\\GUEST\\INITRD");
+const LINUX_CMDLINE: &CStr16 = uefi::cstr16!("\\EFI\\JUANITOS\\GUEST\\CMDLINE");
+
+/// A Linux guest's memory.
+const LINUX_MEM_BYTES: u64 = 256 << 20;
+/// What a Linux guest is told about its machine: a serial console, no
+/// local or I/O APIC, no ACPI or PCI (the platform has neither), and a
+/// TSC it can trust at the frequency the host measured (appended).
+const LINUX_BASE_CMDLINE: &str = "console=ttyS0 earlyprintk=serial,ttyS0,115200 \
+    nolapic noapic acpi=off pci=off nokaslr tsc=reliable io_delay=none panic=-1";
 
 /// QEMU's `isa-debug-exit` port: a write makes QEMU exit with
 /// `(value << 1) | 1`. Real hardware ignores the port.
@@ -137,20 +164,153 @@ fn take_framebuffer() -> Result<(), String> {
     Ok(())
 }
 
-/// `\EFI\JUANITOS\GUEST.BIN` from the volume this image was loaded
-/// from, if it exists.
-fn load_guest_file() -> Option<Vec<u8>> {
-    let sfs = boot::get_image_file_system(boot::image_handle()).ok()?;
-    let mut fs = uefi::fs::FileSystem::new(sfs);
-    let data = fs.read(GUEST_FILE).ok()?;
-    if data.is_empty() || data.len() as u64 > GUEST_IMAGE_MAX {
-        println!(
-            "{GUEST_FILE}: {} bytes, not usable (1..={GUEST_IMAGE_MAX})",
-            data.len()
-        );
-        return None;
+/// What the guest is.
+enum Guest {
+    /// A flat image for 0000:7C00, started in real mode.
+    BootSector {
+        image: Vec<u8>,
+        source: &'static str,
+    },
+    /// A bzImage, its RAM disk and extra command-line arguments.
+    Linux {
+        kernel: Vec<u8>,
+        initrd: Option<Vec<u8>>,
+        extra: String,
+    },
+}
+
+/// The guest from the volume this image was loaded from, or the
+/// built-in one.
+fn find_guest() -> Guest {
+    let fs = boot::get_image_file_system(boot::image_handle())
+        .ok()
+        .map(uefi::fs::FileSystem::new);
+    let Some(mut fs) = fs else {
+        return Guest::BootSector {
+            image: vm::guest::builtin().to_vec(),
+            source: "built in",
+        };
+    };
+    if let Ok(kernel) = fs.read(LINUX_KERNEL) {
+        let initrd = fs.read(LINUX_INITRD).ok();
+        let extra = fs
+            .read(LINUX_CMDLINE)
+            .ok()
+            .map(|b| {
+                String::from_utf8_lossy(&b)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        return Guest::Linux {
+            kernel,
+            initrd,
+            extra,
+        };
     }
-    Some(data)
+    match fs.read(GUEST_FILE) {
+        Ok(data) if !data.is_empty() && data.len() as u64 <= GUEST_IMAGE_MAX => Guest::BootSector {
+            image: data,
+            source: "from the boot volume",
+        },
+        Ok(data) => {
+            println!(
+                "{GUEST_FILE}: {} bytes, not usable (1..={GUEST_IMAGE_MAX})",
+                data.len()
+            );
+            Guest::BootSector {
+                image: vm::guest::builtin().to_vec(),
+                source: "built in",
+            }
+        }
+        Err(_) => Guest::BootSector {
+            image: vm::guest::builtin().to_vec(),
+            source: "built in",
+        },
+    }
+}
+
+/// Put the guest into fresh guest memory; its first CPU state.
+fn load_guest(
+    pm: &mut PhysMemory,
+    guest: &Guest,
+    tsc_hz: u64,
+) -> Result<(GuestMemory, StartState), String> {
+    match guest {
+        Guest::BootSector { image, source } => {
+            println!(
+                "Guest: {} byte boot image, {source}, at {GUEST_LOAD_ADDR:#x}",
+                image.len()
+            );
+            let gm = GuestMemory::new(pm, GUEST_MEM_BYTES)?;
+            gm.load(GUEST_LOAD_ADDR, image)?;
+            Ok((gm, StartState::real_mode(GUEST_ENTRY_IP, GUEST_STACK_SP)))
+        }
+        Guest::Linux {
+            kernel,
+            initrd,
+            extra,
+        } => {
+            let k = Kernel::parse(kernel).map_err(|e| alloc::format!("{LINUX_KERNEL}: {e}"))?;
+            let mut cmdline =
+                alloc::format!("{LINUX_BASE_CMDLINE} tsc_early_khz={}", tsc_hz / 1000);
+            if !extra.is_empty() {
+                cmdline.push(' ');
+                cmdline.push_str(extra);
+            }
+            let initrd_len = initrd.as_ref().map(|i| i.len() as u64);
+            let plan = linux::plan(&k, initrd_len, &cmdline, LINUX_MEM_BYTES)?;
+            println!(
+                "Guest: Linux, boot protocol {}.{:02}, {} KiB kernel, {}",
+                k.version >> 8,
+                k.version & 0xff,
+                kernel.len() >> 10,
+                match initrd_len {
+                    Some(len) => alloc::format!("{} KiB RAM disk", len >> 10),
+                    None => String::from("no RAM disk"),
+                }
+            );
+            println!("  command line: {cmdline}");
+            let gm = GuestMemory::new(pm, LINUX_MEM_BYTES)?;
+            gm.load(linux::GDT_ADDR, &plan.gdt)?;
+            gm.load(linux::BOOT_PARAMS_ADDR, &plan.boot_params)?;
+            gm.load(linux::CMDLINE_ADDR, &plan.cmdline)?;
+            gm.load(linux::KERNEL_ADDR, k.payload)?;
+            if let (Some(addr), Some(data)) = (plan.initrd_addr, initrd) {
+                gm.load(addr, data)?;
+            }
+            Ok((gm, plan.start))
+        }
+    }
+}
+
+/// TSC ticks per second, measured against the firmware's stall.
+fn measure_tsc() -> u64 {
+    const MS: u64 = 50;
+    let start = cpu::rdtsc();
+    boot::stall(core::time::Duration::from_millis(MS));
+    cpu::rdtsc().wrapping_sub(start) * (1000 / MS)
+}
+
+/// The firmware's date and time (a fixed date if its clock fails).
+fn firmware_time() -> DateTime {
+    match runtime::get_time() {
+        Ok(t) => DateTime {
+            year: t.year(),
+            month: t.month(),
+            day: t.day(),
+            hour: t.hour(),
+            minute: t.minute(),
+            second: t.second(),
+        },
+        Err(_) => DateTime {
+            year: 2026,
+            month: 1,
+            day: 1,
+            ..DateTime::default()
+        },
+    }
 }
 
 fn mib(bytes: u64) -> u64 {
@@ -215,14 +375,19 @@ fn run() -> bool {
         println!("  {line}");
     }
 
-    // 3. The guest image, while the firmware can still read files.
-    let (image, image_source): (Vec<u8>, &str) = match load_guest_file() {
-        Some(data) => (data, "from the boot volume"),
-        None => (vm::guest::builtin().to_vec(), "built in"),
-    };
+    // 3. The guest, time and date, while the firmware can still tell.
+    let guest = find_guest();
+    let tsc_hz = measure_tsc();
+    let now = firmware_time();
     println!(
-        "Guest image: {} bytes, {image_source}, loaded at {GUEST_LOAD_ADDR:#x}",
-        image.len()
+        "TSC: {} MHz; firmware clock: {:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        tsc_hz / 1_000_000,
+        now.year,
+        now.month,
+        now.day,
+        now.hour,
+        now.minute,
+        now.second
     );
 
     // 4. Leave the firmware.
@@ -250,6 +415,7 @@ fn run() -> bool {
     println!("Interrupts: {}", arch::pic::silence());
     let gdt = arch::gdt::init();
     arch::idt::init();
+    println!("Timer: {}", arch::timer::init(tsc_hz));
     let fb_end = 0x1_0000_0000u64;
     let top = layout::identity_map_top(pm.top(), fb_end);
     let cr3 = match mem::build_identity_map(&mut pm, top) {
@@ -268,17 +434,14 @@ fn run() -> bool {
     );
 
     // 6. The VM.
-    let gm = match vm::GuestMemory::new(&mut pm, GUEST_MEM_BYTES) {
-        Ok(gm) => gm,
+    let (gm, start) = match load_guest(&mut pm, &guest, tsc_hz) {
+        Ok(loaded) => loaded,
         Err(e) => {
-            println!("Guest memory: {e}");
+            println!("Guest: {e}");
             return false;
         }
     };
-    if let Err(e) = gm.load(GUEST_LOAD_ADDR, &image) {
-        println!("Guest image: {e}");
-        return false;
-    }
+    drop(guest);
     println!(
         "Guest memory: {} MiB at host {:#x}",
         mib(gm.size),
@@ -286,10 +449,9 @@ fn run() -> bool {
     );
     let host = vm::vmx::HostState { gdt, cr3 };
     let built: Result<alloc::boxed::Box<dyn Vcpu>, String> = match vendor {
-        Vendor::Intel => {
-            vm::vmx::VmxVcpu::new(&mut pm, &gm, &host).map(|v| alloc::boxed::Box::new(v) as _)
-        }
-        _ => vm::svm::SvmVcpu::new(&mut pm, &gm).map(|v| alloc::boxed::Box::new(v) as _),
+        Vendor::Intel => vm::vmx::VmxVcpu::new(&mut pm, &gm, &host, &start)
+            .map(|v| alloc::boxed::Box::new(v) as _),
+        _ => vm::svm::SvmVcpu::new(&mut pm, &gm, &start).map(|v| alloc::boxed::Box::new(v) as _),
     };
     let mut vcpu = match built {
         Ok(v) => v,
@@ -300,20 +462,31 @@ fn run() -> bool {
     };
     println!("Virtual CPU on {}: entering the guest", vcpu.name());
     let mut stats = ExitStats::new();
-    let start = cpu::rdtsc();
-    let outcome = vm::run_guest(vcpu.as_mut(), &mut stats);
-    let cycles = cpu::rdtsc().wrapping_sub(start);
+    let started = cpu::rdtsc();
+    let mut platform = Platform::new(
+        Clock {
+            start: started,
+            hz: tsc_hz,
+        },
+        now,
+    );
+    let outcome = vm::run_guest(vcpu.as_mut(), &mut stats, &mut platform);
+    let cycles = cpu::rdtsc().wrapping_sub(started);
 
     // 7. The summary.
     println!();
     let ok = match &outcome {
         Outcome::Halted => {
             println!(
-                "Guest halted after {} exits ({} M cycles).",
+                "Guest halted after {} exits ({} ms).",
                 stats.total(),
-                cycles / 1_000_000
+                cycles * 1000 / tsc_hz.max(1)
             );
             true
+        }
+        Outcome::Reset => {
+            println!("Guest reset its machine after {} exits.", stats.total());
+            false
         }
         Outcome::TripleFault => {
             println!("Guest triple-faulted after {} exits.", stats.total());

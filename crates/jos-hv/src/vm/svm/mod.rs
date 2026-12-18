@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! AMD-V: SVM enabled in EFER, a host save area, one VMCB, nested page
-//! tables over the guest's memory, and the guest started in real mode
-//! (SVM has always run real-mode guests natively).
+//! tables over the guest's memory in 2 MiB pages, and the guest started
+//! in whatever state [`StartState`] says (SVM has always run real-mode
+//! guests natively).
+//!
+//! Interrupts reach the guest through EVENTINJ. When the guest cannot
+//! take one yet, a virtual interrupt request (V_IRQ) with its intercept
+//! makes the CPU exit the moment it can; an event whose delivery an exit
+//! interrupted (EXITINTINFO) is injected again.
 //!
 //! Every I/O port is intercepted through an all-ones permission map, so
 //! the guest's view of devices is entirely what [`crate::vm`] emulates.
@@ -16,14 +22,17 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use jos_hv::decode::{self, IoAccess};
-use jos_hv::layout::{self, GUEST_ENTRY_IP, GUEST_STACK_SP, PAGE};
+use jos_hv::layout::{self, PAGE};
 use jos_hv::msr;
-use jos_hv::seg::{Segment, Segments};
+use jos_hv::seg::{Segment, StartState};
 
 use self::vmcb::*;
 use crate::cpu;
 use crate::mem::PhysMemory;
-use crate::vm::{self, Exit, ExitKind, GuestMemory, GuestRegs, MsrAccess, Vcpu};
+use crate::vm::{self, Exit, ExitKind, GuestMemory, GuestRegs, Leaf, MsrAccess, Vcpu};
+
+/// RFLAGS.IF.
+const RFLAGS_IF: u64 = 1 << 9;
 
 /// Is AMD-V there and usable? Returns what was found, for the log.
 pub fn probe() -> Result<Vec<String>, String> {
@@ -75,8 +84,9 @@ unsafe fn write_segment(vmcb: u64, at: u64, seg: &Segment) {
 }
 
 impl SvmVcpu {
-    /// Enable SVM, build the nested page tables and the VMCB.
-    pub fn new(pm: &mut PhysMemory, gm: &GuestMemory) -> Result<Self, String> {
+    /// Enable SVM, build the nested page tables and the VMCB, with the
+    /// guest in `start`.
+    pub fn new(pm: &mut PhysMemory, gm: &GuestMemory, start: &StartState) -> Result<Self, String> {
         let hsave = pm.alloc_page()?;
         let host_vmcb = pm.alloc_page()?;
         let vmcb = pm.alloc_page()?;
@@ -102,7 +112,13 @@ impl SvmVcpu {
             core::arch::asm!("vmsave rax", in("rax") host_vmcb, options(nostack));
         }
 
-        let npt_pml4 = vm::map_guest_memory(pm, gm, layout::npt_table_entry, layout::npt_leaf_4k)?;
+        // Every SVM CPU with nested paging walks 2 MiB nested pages.
+        let npt_pml4 = vm::map_guest_memory(
+            pm,
+            gm,
+            layout::npt_table_entry,
+            Leaf::Huge(layout::npt_leaf_2m),
+        )?;
         let has_nrip = cpu::cpuid(0x8000_000a, 0).edx & (1 << 3) != 0;
 
         // SAFETY: `vmcb` is a zeroed page of ours; every offset is a
@@ -138,8 +154,9 @@ impl SvmVcpu {
             write::<u32>(vmcb, GUEST_ASID, 1);
             write::<u64>(vmcb, NP_ENABLE, 1);
             write::<u64>(vmcb, N_CR3, npt_pml4);
+            write::<u64>(vmcb, V_INTR, V_INTR_MASKING);
 
-            let s = Segments::real_mode_start();
+            let s = &start.segments;
             write_segment(vmcb, SEG_ES, &s.es);
             write_segment(vmcb, SEG_CS, &s.cs);
             write_segment(vmcb, SEG_SS, &s.ss);
@@ -148,28 +165,32 @@ impl SvmVcpu {
             write_segment(vmcb, SEG_GS, &s.gs);
             write_segment(vmcb, SEG_TR, &s.tr);
             write_segment(vmcb, SEG_LDTR, &s.ldtr);
-            write::<u32>(vmcb, SEG_GDTR + SEG_LIMIT, 0xffff);
-            write::<u32>(vmcb, SEG_IDTR + SEG_LIMIT, 0xffff);
+            write::<u32>(vmcb, SEG_GDTR + SEG_LIMIT, start.gdtr.limit);
+            write::<u64>(vmcb, SEG_GDTR + SEG_BASE, start.gdtr.base);
+            write::<u32>(vmcb, SEG_IDTR + SEG_LIMIT, start.idtr.limit);
+            write::<u64>(vmcb, SEG_IDTR + SEG_BASE, start.idtr.base);
             write::<u8>(vmcb, CPL, 0);
             // VMRUN insists on SVME in the guest's EFER; the guest never
             // sees it since EFER is intercepted.
             write::<u64>(vmcb, EFER, EFER_SVME);
-            // Reset CR0: CD, NW, ET.
-            write::<u64>(vmcb, CR0, 0x6000_0010);
+            write::<u64>(vmcb, CR0, start.cr0);
             write::<u64>(vmcb, CR3, 0);
             write::<u64>(vmcb, CR4, 0);
             write::<u64>(vmcb, DR7, 0x400);
             write::<u64>(vmcb, DR6, 0xffff_0ff0);
             write::<u64>(vmcb, RFLAGS, 0x2);
-            write::<u64>(vmcb, RIP, GUEST_ENTRY_IP);
-            write::<u64>(vmcb, RSP, GUEST_STACK_SP);
+            write::<u64>(vmcb, RIP, start.rip);
+            write::<u64>(vmcb, RSP, start.rsp);
             write::<u64>(vmcb, RAX, 0);
             // The power-on PAT: WB, WT, UC-, UC, twice.
             write::<u64>(vmcb, G_PAT, 0x0007_0406_0007_0406);
         }
 
         Ok(SvmVcpu {
-            regs: GuestRegs::default(),
+            regs: GuestRegs {
+                rsi: start.rsi,
+                ..GuestRegs::default()
+            },
             vmcb,
             host_vmcb,
             has_nrip,
@@ -210,9 +231,26 @@ impl Vcpu for SvmVcpu {
         self.exit_code = code;
         self.exit_info1 = self.field(EXITINFO1);
         self.exit_info2 = self.field(EXITINFO2);
+        // An event the exit cut short is delivered at the next entry;
+        // whatever was injected for this one is spent.
+        let interrupted = self.field(EXITINTINFO);
+        self.set_field(
+            EVENTINJ,
+            if interrupted & EVENT_VALID != 0 {
+                interrupted
+            } else {
+                0
+            },
+        );
         let name = decode::svm_exit_name(code);
         let kind = match code {
             EXIT_INTR | EXIT_NMI => ExitKind::Interrupt,
+            EXIT_VINTR => {
+                // The guest can take an interrupt: drop the request that
+                // asked for this exit, the run loop injects the real one.
+                self.set_interrupt_window_exit(false)?;
+                ExitKind::Internal
+            }
             EXIT_CPUID => ExitKind::Cpuid,
             EXIT_HLT => ExitKind::Hlt,
             EXIT_IOIO => ExitKind::Io(IoAccess::from_svm(self.exit_info1)),
@@ -251,6 +289,9 @@ impl Vcpu for SvmVcpu {
             }
         };
         self.set_field(RIP, next);
+        // The shadow of an `sti` or `mov ss` covered only the skipped
+        // instruction.
+        self.set_field(INTERRUPT_SHADOW, 0);
         Ok(())
     }
 
@@ -290,6 +331,37 @@ impl Vcpu for SvmVcpu {
             EVENTINJ,
             u64::from(vector) | EVENT_TYPE_EXCEPTION | EVENT_VALID | error,
         );
+        Ok(())
+    }
+
+    fn interrupts_enabled(&self) -> bool {
+        self.field(RFLAGS) & RFLAGS_IF != 0
+    }
+
+    fn ready_for_interrupt(&self) -> bool {
+        self.interrupts_enabled()
+            && self.field(INTERRUPT_SHADOW) & 1 == 0
+            && self.field(EVENTINJ) & EVENT_VALID == 0
+    }
+
+    fn inject_interrupt(&mut self, vector: u8) -> Result<(), String> {
+        self.set_field(EVENTINJ, u64::from(vector) | EVENT_TYPE_INTR | EVENT_VALID);
+        Ok(())
+    }
+
+    fn set_interrupt_window_exit(&mut self, on: bool) -> Result<(), String> {
+        let request = V_IRQ | V_INTR_PRIO_MAX | V_IGN_TPR;
+        let v_intr = self.field(V_INTR) & !request;
+        // SAFETY: the VMCB is ours and INTERCEPT_MISC1 a 32-bit field.
+        let misc1 = unsafe { read::<u32>(self.vmcb, INTERCEPT_MISC1) } & !INTERCEPT_VINTR;
+        let (v_intr, misc1) = if on {
+            (v_intr | request, misc1 | INTERCEPT_VINTR)
+        } else {
+            (v_intr, misc1)
+        };
+        self.set_field(V_INTR, v_intr);
+        // SAFETY: as above.
+        unsafe { write::<u32>(self.vmcb, INTERCEPT_MISC1, misc1) };
         Ok(())
     }
 

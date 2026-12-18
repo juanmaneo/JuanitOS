@@ -15,7 +15,14 @@
 //!   checks on the control-register and EFER writes that switch modes;
 //! - [`layout`]: physical memory (the firmware memory map, page-table
 //!   arithmetic, EPT and NPT entries) and the guest's address space;
-//! - [`seg`]: segment descriptors for a guest starting in real mode;
+//! - [`seg`]: the state a guest's CPU starts in (real mode for a boot
+//!   sector, flat protected mode for Linux);
+//! - [`linux`]: Linux's x86 boot protocol (bzImage header, zero page,
+//!   e820 map, where the kernel, command line and initrd go);
+//! - the guest's platform, the legacy PC devices every x86 kernel
+//!   expects: [`pic`] (8259 pair), [`pit`] (8254 timer), [`rtc`] (CMOS
+//!   clock), [`uart`] (16550 serial port), wired together on the I/O
+//!   bus by [`platform`];
 //! - [`guest_io`]: the guest's serial output, line by line;
 //! - [`stats`]: counting VM exits for the summary at the end.
 //!
@@ -39,9 +46,15 @@ pub mod ctrl;
 pub mod decode;
 pub mod guest_io;
 pub mod layout;
+pub mod linux;
 pub mod msr;
+pub mod pic;
+pub mod pit;
+pub mod platform;
+pub mod rtc;
 pub mod seg;
 pub mod stats;
+pub mod uart;
 
 /// The CPU vendor, from CPUID leaf 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

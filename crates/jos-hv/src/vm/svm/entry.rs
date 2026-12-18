@@ -4,7 +4,11 @@
 //! registers, RFLAGS, RIP, RSP, RAX) with the host save area; FS, GS,
 //! TR, LDTR and the syscall MSRs are moved by VMLOAD/VMSAVE, and the
 //! other general-purpose registers by this stub. GIF is cleared around
-//! the run so nothing interrupts the switch.
+//! the run so nothing interrupts the switch; RFLAGS.IF is set for the
+//! run itself, because with V_INTR_MASKING the host's IF decides whether
+//! a physical interrupt (the host timer) ends the guest's run. Back in
+//! the host it is cleared again before GIF is set, so the interrupt
+//! waits for the kernel to take it.
 
 use core::arch::global_asm;
 
@@ -25,6 +29,7 @@ global_asm!(
     "  push rsi",
     "  push rdi",
     "  clgi",
+    "  sti",
     "  mov rax, rdi",
     "  vmload rax",
     "  mov rcx, [rsi + 8]",
@@ -64,6 +69,7 @@ global_asm!(
     "  vmsave rax",
     "  mov rax, [rsp + 16]",
     "  vmload rax",
+    "  cli",
     "  stgi",
     "  add rsp, 24",
     "  pop r15",

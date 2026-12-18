@@ -10,15 +10,28 @@ pub const INTERCEPT_MISC2: u64 = 0x010;
 pub const IOPM_BASE_PA: u64 = 0x040;
 pub const MSRPM_BASE_PA: u64 = 0x048;
 pub const GUEST_ASID: u64 = 0x058;
+pub const V_INTR: u64 = 0x060;
+pub const INTERRUPT_SHADOW: u64 = 0x068;
 pub const EXITCODE: u64 = 0x070;
 pub const EXITINFO1: u64 = 0x078;
 pub const EXITINFO2: u64 = 0x080;
+pub const EXITINTINFO: u64 = 0x088;
 pub const NP_ENABLE: u64 = 0x090;
 pub const EVENTINJ: u64 = 0x0a8;
 pub const N_CR3: u64 = 0x0b0;
 pub const NRIP: u64 = 0x0c8;
 
-// EVENTINJ: vector, type (bits 10:8), error code valid, valid, error code.
+// V_INTR: a virtual interrupt request (V_IRQ) at the highest priority,
+// whatever the guest's TPR; V_INTR_MASKING makes the guest's RFLAGS.IF
+// mask only virtual interrupts, the host's the physical ones.
+pub const V_IRQ: u64 = 1 << 8;
+pub const V_INTR_PRIO_MAX: u64 = 0xf << 16;
+pub const V_IGN_TPR: u64 = 1 << 20;
+pub const V_INTR_MASKING: u64 = 1 << 24;
+
+// EVENTINJ and EXITINTINFO: vector, type (bits 10:8), error code valid,
+// valid, error code.
+pub const EVENT_TYPE_INTR: u64 = 0;
 pub const EVENT_TYPE_EXCEPTION: u64 = 3 << 8;
 pub const EVENT_ERROR_VALID: u64 = 1 << 11;
 pub const EVENT_VALID: u64 = 1 << 31;
@@ -28,6 +41,7 @@ pub const INTERCEPT_INTR: u32 = 1 << 0;
 pub const INTERCEPT_NMI: u32 = 1 << 1;
 pub const INTERCEPT_SMI: u32 = 1 << 2;
 pub const INTERCEPT_INIT: u32 = 1 << 3;
+pub const INTERCEPT_VINTR: u32 = 1 << 4;
 pub const INTERCEPT_CPUID: u32 = 1 << 18;
 pub const INTERCEPT_INVD: u32 = 1 << 22;
 pub const INTERCEPT_HLT: u32 = 1 << 24;
@@ -47,6 +61,7 @@ pub const INTERCEPT_SKINIT: u32 = 1 << 6;
 // Exit codes.
 pub const EXIT_INTR: u64 = 0x60;
 pub const EXIT_NMI: u64 = 0x61;
+pub const EXIT_VINTR: u64 = 0x64;
 pub const EXIT_CPUID: u64 = 0x72;
 pub const EXIT_HLT: u64 = 0x78;
 pub const EXIT_IOIO: u64 = 0x7b;

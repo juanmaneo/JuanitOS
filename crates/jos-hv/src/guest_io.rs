@@ -6,28 +6,6 @@
 
 use alloc::string::String;
 
-/// COM1 data register.
-pub const COM1: u16 = 0x3f8;
-/// The Bochs/QEMU debug console port.
-pub const DEBUGCON: u16 = 0xe9;
-
-/// Ports whose writes are guest console output.
-pub fn is_console_port(port: u16) -> bool {
-    port == COM1 || port == DEBUGCON
-}
-
-/// Reads of COM1's line status register say "transmitter empty" so a
-/// polling guest never waits; every other port reads as all ones, as an
-/// absent device does on an ISA bus.
-pub fn read_port(port: u16) -> u32 {
-    const COM1_LSR: u16 = COM1 + 5;
-    if port == COM1_LSR {
-        0x60
-    } else {
-        0xffff_ffff
-    }
-}
-
 /// Line assembly for the guest console.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct GuestConsole {
@@ -89,15 +67,6 @@ impl GuestConsole {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn ports() {
-        assert!(is_console_port(COM1));
-        assert!(is_console_port(DEBUGCON));
-        assert!(!is_console_port(0x3f9));
-        assert_eq!(read_port(COM1 + 5), 0x60);
-        assert_eq!(read_port(0x60), 0xffff_ffff);
-    }
 
     #[test]
     fn lines() {

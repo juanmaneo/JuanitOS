@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! Intel VT-x: VMX root operation, one VMCS, an EPT over the guest's
-//! memory, and the guest started in real mode with the unrestricted-
-//! guest control (so no virtual-8086 trickery: the CPU runs real-mode
-//! code itself, as every Intel core since Westmere can).
+//! memory (2 MiB pages where the CPU has them), and the guest started
+//! with the unrestricted-guest control (so no virtual-8086 trickery: the
+//! CPU runs real-mode code itself, as every Intel core since Westmere
+//! can).
 //!
 //! The host side of the VMCS is this kernel as it is when the VM is
 //! created: its GDT/TSS, its IDT, its identity page tables and the exit
-//! stub of [`entry`]. The guest side is the reset state of [`jos_hv::seg`]
-//! with RIP at the loaded image.
+//! stub of [`entry`]. The guest side is a [`StartState`].
+//!
+//! Interrupts reach the guest through the VM-entry interruption field.
+//! When the guest cannot take one yet, interrupt-window exiting brings
+//! it back the moment it can; an event whose delivery an exit cut short
+//! (the IDT-vectoring information) is injected again.
 //!
 //! The guest switches modes itself; the VMCS follows it. CR0.PG is
 //! intercepted so that turning paging on with EFER.LME set enters long
@@ -24,18 +29,22 @@ use alloc::vec::Vec;
 
 use jos_hv::ctrl;
 use jos_hv::decode::{self, CrAccess, CrAccessKind, IoAccess};
-use jos_hv::layout::{self, GUEST_ENTRY_IP, GUEST_STACK_SP};
+use jos_hv::layout;
 use jos_hv::msr;
-use jos_hv::seg::{Segment, Segments};
+use jos_hv::seg::{Segment, StartState};
 
 use self::vmcs::*;
 use crate::arch::gdt;
 use crate::cpu;
 use crate::mem::PhysMemory;
-use crate::vm::{self, Exit, ExitKind, GuestMemory, GuestRegs, MsrAccess, Vcpu, GP};
+use crate::vm::{self, Exit, ExitKind, GuestMemory, GuestRegs, Leaf, MsrAccess, Vcpu, GP};
 
 /// CR0.NE: VMX needs it set, so the guest only sees it in the shadow.
 const CR0_NE: u64 = 1 << 5;
+/// RFLAGS.IF.
+const RFLAGS_IF: u64 = 1 << 9;
+/// Interruptibility state: blocking by `sti`, blocking by `mov ss`.
+const BLOCKING_STI_MOV_SS: u64 = 0b11;
 /// The power-on PAT: WB, WT, UC-, UC, twice.
 const RESET_PAT: u64 = 0x0007_0406_0007_0406;
 
@@ -112,6 +121,8 @@ pub struct VmxVcpu {
     memory: GuestMemory,
     launched: bool,
     entry_ctls: u32,
+    /// The primary processor-based controls, for the interrupt window.
+    proc_ctls: u32,
     /// CR8 (the task priority), which nothing else holds: the guest has
     /// no local APIC.
     cr8: u64,
@@ -174,9 +185,14 @@ fn write_segment(seg: &Segment, sel: u64, base: u64, limit: u64, ar: u64) -> Res
 }
 
 impl VmxVcpu {
-    /// Enter VMX operation, build the EPT and the VMCS. The VM is ready
-    /// to run afterwards.
-    pub fn new(pm: &mut PhysMemory, gm: &GuestMemory, host: &HostState) -> Result<Self, String> {
+    /// Enter VMX operation, build the EPT and the VMCS, with the guest
+    /// in `start`. The VM is ready to run afterwards.
+    pub fn new(
+        pm: &mut PhysMemory,
+        gm: &GuestMemory,
+        host: &HostState,
+        start: &StartState,
+    ) -> Result<Self, String> {
         // SAFETY: capability MSRs of a VMX-capable CPU (probe() passed).
         let (basic, cr0_fixed0, cr0_fixed1, cr4_fixed0, cr4_fixed1, ept_caps) = unsafe {
             (
@@ -213,7 +229,12 @@ impl VmxVcpu {
         }
 
         // Second-level translation.
-        let ept_pml4 = vm::map_guest_memory(pm, gm, layout::ept_table_entry, layout::ept_leaf_4k)?;
+        let leaf = if ept_caps & EPT_CAP_2M != 0 {
+            Leaf::Huge(layout::ept_leaf_2m)
+        } else {
+            Leaf::Small(layout::ept_leaf_4k)
+        };
+        let ept_pml4 = vm::map_guest_memory(pm, gm, layout::ept_table_entry, leaf)?;
         if ept_caps & EPT_CAP_INVEPT != 0 && ept_caps & EPT_CAP_INVEPT_ALL != 0 {
             // SAFETY: in VMX operation with all-context INVEPT supported.
             unsafe { invept_all() }.map_err(|e| alloc::format!("invept: {}", e.describe()))?;
@@ -228,6 +249,17 @@ impl VmxVcpu {
             has_true,
             "pin-based",
         )?;
+        // SAFETY: capability MSR of a VMX-capable CPU.
+        let proc_caps = unsafe {
+            cpu::rdmsr(if has_true {
+                IA32_VMX_TRUE_PROCBASED_CTLS
+            } else {
+                IA32_VMX_PROCBASED_CTLS
+            })
+        };
+        if !ctrl::allows(proc_caps, PROC_INTERRUPT_WINDOW_EXITING) {
+            return Err(String::from("no interrupt-window exiting"));
+        }
         let proc = fit(
             PROC_HLT_EXITING
                 | PROC_UNCONDITIONAL_IO_EXITING
@@ -306,7 +338,7 @@ impl VmxVcpu {
         // CR0: NE is VMX's, PG switches long mode on and off; CR4: VMXE
         // is ours. Writes to those bits exit and are shadowed.
         w(CR0_GUEST_HOST_MASK, CR0_NE | msr::CR0_PG)?;
-        w(CR0_READ_SHADOW, 0)?;
+        w(CR0_READ_SHADOW, start.cr0)?;
         w(CR4_GUEST_HOST_MASK, CR4_VMXE)?;
         w(CR4_READ_SHADOW, 0)?;
 
@@ -346,8 +378,8 @@ impl VmxVcpu {
         w(HOST_IDTR_BASE, cpu::sidt().base)?;
         w(HOST_RIP, entry::exit_handler_address())?;
 
-        // Guest state: real mode at the image.
-        let s = Segments::real_mode_start();
+        // Guest state.
+        let s = &start.segments;
         write_segment(
             &s.cs,
             GUEST_CS_SEL,
@@ -404,16 +436,19 @@ impl VmxVcpu {
             GUEST_LDTR_LIMIT,
             GUEST_LDTR_AR,
         )?;
-        w(GUEST_GDTR_BASE, 0)?;
-        w(GUEST_GDTR_LIMIT, 0xffff)?;
-        w(GUEST_IDTR_BASE, 0)?;
-        w(GUEST_IDTR_LIMIT, 0xffff)?;
-        w(GUEST_CR0, ctrl::guest_real_mode_cr0(cr0_fixed0, cr0_fixed1))?;
+        w(GUEST_GDTR_BASE, start.gdtr.base)?;
+        w(GUEST_GDTR_LIMIT, u64::from(start.gdtr.limit))?;
+        w(GUEST_IDTR_BASE, start.idtr.base)?;
+        w(GUEST_IDTR_LIMIT, u64::from(start.idtr.limit))?;
+        w(
+            GUEST_CR0,
+            ctrl::guest_cr0(start.cr0, cr0_fixed0, cr0_fixed1),
+        )?;
         w(GUEST_CR3, 0)?;
         w(GUEST_CR4, ctrl::fixed_cr(0, cr4_fixed0, cr4_fixed1))?;
         w(GUEST_DR7, 0x400)?;
-        w(GUEST_RSP, GUEST_STACK_SP)?;
-        w(GUEST_RIP, GUEST_ENTRY_IP)?;
+        w(GUEST_RSP, start.rsp)?;
+        w(GUEST_RIP, start.rip)?;
         w(GUEST_RFLAGS, 0x2)?;
         w(GUEST_PENDING_DEBUG, 0)?;
         w(GUEST_SYSENTER_CS, 0)?;
@@ -427,10 +462,14 @@ impl VmxVcpu {
         w(VMCS_LINK_POINTER, u64::MAX)?;
 
         Ok(VmxVcpu {
-            regs: GuestRegs::default(),
+            regs: GuestRegs {
+                rsi: start.rsi,
+                ..GuestRegs::default()
+            },
             memory: *gm,
             launched: false,
             entry_ctls,
+            proc_ctls: proc,
             cr8: 0,
             cr0_fixed0,
             cr0_fixed1,
@@ -503,11 +542,9 @@ impl VmxVcpu {
                 };
                 w(ENTRY_CONTROLS, u64::from(self.entry_ctls))?;
                 w(CR0_READ_SHADOW, value)?;
-                // Unrestricted guest: PE and PG are the guest's to clear.
-                let pe_pg = msr::CR0_PE | msr::CR0_PG;
                 w(
                     GUEST_CR0,
-                    ctrl::fixed_cr(value, self.cr0_fixed0 & !pe_pg, self.cr0_fixed1),
+                    ctrl::guest_cr0(value, self.cr0_fixed0, self.cr0_fixed1),
                 )?;
             }
             (4, CrAccessKind::MovToCr) => {
@@ -604,6 +641,19 @@ impl Vcpu for VmxVcpu {
         self.exit_reason = reason as u32;
         self.exit_qualification = r(EXIT_QUALIFICATION)?;
         self.exit_instruction_len = r(EXIT_INSTRUCTION_LEN)?;
+        // An event the exit cut short is delivered at the next entry
+        // (the exit itself cleared the entry field).
+        let vectoring = r(IDT_VECTORING_INFO)?;
+        if vectoring & INTR_VALID != 0 {
+            if vectoring & INTR_ERROR_VALID != 0 {
+                w(ENTRY_EXCEPTION_ERROR_CODE, r(IDT_VECTORING_ERROR_CODE)?)?;
+            }
+            w(ENTRY_INSTRUCTION_LEN, self.exit_instruction_len)?;
+            w(
+                ENTRY_INTERRUPTION_INFO,
+                vectoring & !INTR_VECTORING_RESERVED,
+            )?;
+        }
         let basic = (reason & 0xffff) as u16;
         let name = decode::vmx_exit_name(basic);
         if reason & (1 << 31) != 0 {
@@ -631,6 +681,11 @@ impl Vcpu for VmxVcpu {
             }
             1 => ExitKind::Interrupt,
             2 => ExitKind::TripleFault,
+            7 => {
+                // The guest can take an interrupt: the run loop injects it.
+                self.set_interrupt_window_exit(false)?;
+                ExitKind::Internal
+            }
             10 => ExitKind::Cpuid,
             12 => ExitKind::Hlt,
             28 => self.cr_access(CrAccess::from_vmx(self.exit_qualification))?,
@@ -657,7 +712,14 @@ impl Vcpu for VmxVcpu {
 
     fn skip_instruction(&mut self) -> Result<(), String> {
         let rip = r(GUEST_RIP)?;
-        w(GUEST_RIP, rip + self.exit_instruction_len)
+        w(GUEST_RIP, rip + self.exit_instruction_len)?;
+        // The shadow of an `sti` or `mov ss` covered only the skipped
+        // instruction.
+        let blocking = r(GUEST_INTERRUPTIBILITY)?;
+        if blocking & BLOCKING_STI_MOV_SS != 0 {
+            w(GUEST_INTERRUPTIBILITY, blocking & !BLOCKING_STI_MOV_SS)?;
+        }
+        Ok(())
     }
 
     fn msr(&mut self, which: u32, write: Option<u64>) -> Result<MsrAccess, String> {
@@ -687,6 +749,36 @@ impl Vcpu for VmxVcpu {
             w(ENTRY_EXCEPTION_ERROR_CODE, u64::from(code))?;
         }
         w(ENTRY_INTERRUPTION_INFO, info)
+    }
+
+    fn interrupts_enabled(&self) -> bool {
+        r(GUEST_RFLAGS).is_ok_and(|rflags| rflags & RFLAGS_IF != 0)
+    }
+
+    fn ready_for_interrupt(&self) -> bool {
+        self.interrupts_enabled()
+            && r(GUEST_INTERRUPTIBILITY).is_ok_and(|b| b & BLOCKING_STI_MOV_SS == 0)
+            && r(ENTRY_INTERRUPTION_INFO).is_ok_and(|info| info & INTR_VALID == 0)
+    }
+
+    fn inject_interrupt(&mut self, vector: u8) -> Result<(), String> {
+        w(
+            ENTRY_INTERRUPTION_INFO,
+            u64::from(vector) | INTR_TYPE_EXTERNAL | INTR_VALID,
+        )
+    }
+
+    fn set_interrupt_window_exit(&mut self, on: bool) -> Result<(), String> {
+        let proc = if on {
+            self.proc_ctls | PROC_INTERRUPT_WINDOW_EXITING
+        } else {
+            self.proc_ctls & !PROC_INTERRUPT_WINDOW_EXITING
+        };
+        if proc != self.proc_ctls {
+            self.proc_ctls = proc;
+            w(PROC_BASED_CONTROLS, u64::from(proc))?;
+        }
+        Ok(())
     }
 
     fn osxsave(&self) -> bool {

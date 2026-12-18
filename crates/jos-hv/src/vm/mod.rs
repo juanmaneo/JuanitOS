@@ -1,16 +1,21 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! A virtual machine: guest memory, a second-level address map (EPT or
-//! NPT) over it, one virtual CPU on the vendor's extensions, and the
-//! loop that runs the guest and services its exits.
+//! NPT) over it, one virtual CPU on the vendor's extensions, the PC
+//! around it ([`jos_hv::platform`]), and the loop that runs the guest
+//! and services its exits.
 //!
-//! The exits a guest from the reset state produces are few and the same
-//! on both vendors: `cpuid` (answered from [`jos_hv::cpuid`]), `in`/`out`
-//! (the console ports go to the kernel's console, everything else is an
-//! empty bus), `rdmsr`/`wrmsr` (the vendor state first, then
-//! [`jos_hv::msr::VirtualMsrs`]), `hlt` (the guest is done) and the
-//! interrupts the host takes between two runs. Mode switches (CR0,
-//! EFER, XCR0) are the backends' business. Anything else stops the
-//! guest with its state printed.
+//! The exits are few and the same on both vendors: `cpuid` (answered
+//! from [`jos_hv::cpuid`]), `in`/`out` (the platform's devices),
+//! `rdmsr`/`wrmsr` (the vendor state first, then
+//! [`jos_hv::msr::VirtualMsrs`]), `hlt`, and the host interrupts that
+//! end a run. Mode switches (CR0, EFER, XCR0) are the backends'
+//! business. Anything else stops the guest with its state printed.
+//!
+//! Time is the host's TSC. Before every entry the platform catches up
+//! with it, the interrupt its PIC raises is injected (or, if the guest
+//! cannot take it yet, an exit is asked for when it can), and the host
+//! timer is armed for the platform's next event so the guest comes back
+//! in time for it. A `hlt` with interrupts enabled sleeps until then.
 
 pub mod guest;
 pub mod svm;
@@ -21,11 +26,12 @@ use alloc::vec::Vec;
 
 use jos_hv::cpuid::{guest_view, Regs};
 use jos_hv::decode::IoAccess;
-use jos_hv::guest_io::{self, GuestConsole};
-use jos_hv::layout::{self, PAGE};
+use jos_hv::layout::{self, PAGE, PAGE_2M};
 use jos_hv::msr::VirtualMsrs;
+use jos_hv::platform::{Effect, Platform};
 use jos_hv::stats::ExitStats;
 
+use crate::arch::timer;
 use crate::cpu;
 use crate::mem::{self, PhysMemory};
 use crate::println;
@@ -108,6 +114,15 @@ pub trait Vcpu {
     /// Deliver exception `vector` at the next entry, instead of letting
     /// the instruction that exited complete.
     fn inject_exception(&mut self, vector: u8, error: Option<u32>) -> Result<(), String>;
+    /// Is RFLAGS.IF set?
+    fn interrupts_enabled(&self) -> bool;
+    /// Can an external interrupt be delivered at the next entry: IF set,
+    /// no interrupt shadow (after `sti` or `mov ss`), no event queued?
+    fn ready_for_interrupt(&self) -> bool;
+    /// Deliver external interrupt `vector` at the next entry.
+    fn inject_interrupt(&mut self, vector: u8) -> Result<(), String>;
+    /// Exit as soon as the guest can take an interrupt (or stop asking).
+    fn set_interrupt_window_exit(&mut self, on: bool) -> Result<(), String>;
     /// Has the guest set CR4.OSXSAVE? (CPUID reports it.)
     fn osxsave(&self) -> bool;
     /// The guest's state, for the log.
@@ -137,7 +152,13 @@ pub struct GuestMemory {
 }
 
 impl GuestMemory {
+    /// `size` bytes, a whole number of 2 MiB pages, 2 MiB-aligned.
     pub fn new(pm: &mut PhysMemory, size: u64) -> Result<Self, String> {
+        if size == 0 || !size.is_multiple_of(PAGE_2M) {
+            return Err(alloc::format!(
+                "guest memory of {size:#x} bytes is not a whole number of 2 MiB pages"
+            ));
+        }
         let host_base = pm
             .alloc_zeroed(size / PAGE, layout::PAGE_2M)
             .map_err(|e| alloc::format!("guest memory: {e}"))?;
@@ -175,13 +196,22 @@ impl GuestMemory {
     }
 }
 
+/// The leaves of a second-level map, with the vendor's entry format.
+#[derive(Debug, Clone, Copy)]
+pub enum Leaf {
+    /// 2 MiB pages, in the page directory.
+    Huge(fn(u64) -> u64),
+    /// 4 KiB pages, in page tables (for EPT without 2 MiB pages).
+    Small(fn(u64) -> u64),
+}
+
 /// Build four-level nested tables mapping guest-physical `[0, size)` to
-/// the host block, 4 KiB leaves, with the vendor's entry format.
+/// the host block, with the vendor's entry format.
 pub fn map_guest_memory(
     pm: &mut PhysMemory,
     gm: &GuestMemory,
     table_entry: fn(u64) -> u64,
-    leaf: fn(u64) -> u64,
+    leaf: Leaf,
 ) -> Result<u64, String> {
     let pml4 = pm.alloc_page()?;
     let mut gpa = 0;
@@ -190,10 +220,18 @@ pub fn map_guest_memory(
         unsafe {
             let pdpt = descend(pm, pml4, layout::pml4_index(gpa), table_entry)?;
             let pd = descend(pm, pdpt, layout::pdpt_index(gpa), table_entry)?;
-            let pt = descend(pm, pd, layout::pd_index(gpa), table_entry)?;
-            *mem::slot(pt, layout::pt_index(gpa)) = leaf(gm.host_base + gpa);
+            match leaf {
+                Leaf::Huge(entry) => {
+                    *mem::slot(pd, layout::pd_index(gpa)) = entry(gm.host_base + gpa);
+                    gpa += PAGE_2M;
+                }
+                Leaf::Small(entry) => {
+                    let pt = descend(pm, pd, layout::pd_index(gpa), table_entry)?;
+                    *mem::slot(pt, layout::pt_index(gpa)) = entry(gm.host_base + gpa);
+                    gpa += PAGE;
+                }
+            }
         }
-        gpa += PAGE;
     }
     Ok(pml4)
 }
@@ -218,30 +256,62 @@ unsafe fn descend(
 /// How the guest ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    /// `hlt`: the guest finished its work.
+    /// `hlt` with interrupts disabled: the guest finished its work.
     Halted,
+    /// The guest reset its machine (keyboard controller or port 0xCF9).
+    Reset,
     TripleFault,
     /// An exit this kernel cannot service (the reason is in the log).
     Stopped(String),
 }
 
-/// A guest that exits this often is looping on something we cannot see.
-const MAX_EXITS: u64 = 5_000_000;
+/// Before an entry: bring the platform up to now, hand the guest the
+/// interrupt it is owed (or ask to be told when it can take it), and
+/// make sure the host timer brings us back for the next device event.
+fn prepare_entry(vcpu: &mut dyn Vcpu, platform: &mut Platform) -> Result<(), String> {
+    platform.update(cpu::rdtsc());
+    if platform.interrupt_pending() && vcpu.ready_for_interrupt() {
+        if let Some(vector) = platform.acknowledge() {
+            vcpu.inject_interrupt(vector)?;
+        }
+    }
+    vcpu.set_interrupt_window_exit(platform.interrupt_pending())?;
+    timer::arm(platform.next_event());
+    Ok(())
+}
+
+/// `hlt` with interrupts enabled: the guest waits for its next
+/// interrupt, so the host sleeps until a device raises one.
+fn wait_for_interrupt(platform: &mut Platform) -> Result<(), String> {
+    loop {
+        platform.update(cpu::rdtsc());
+        if platform.interrupt_pending() {
+            return Ok(());
+        }
+        match platform.next_event() {
+            Some(deadline) => timer::sleep_until(deadline),
+            None => {
+                return Err(String::from(
+                    "the guest waits for an interrupt no device will raise",
+                ))
+            }
+        }
+    }
+}
 
 /// Run the guest to its end, printing its console output as it comes.
-pub fn run_guest(vcpu: &mut dyn Vcpu, stats: &mut ExitStats) -> Outcome {
-    let mut console = GuestConsole::new();
+pub fn run_guest(vcpu: &mut dyn Vcpu, stats: &mut ExitStats, platform: &mut Platform) -> Outcome {
     let mut msrs = VirtualMsrs::new();
     let outcome = loop {
+        if let Err(e) = prepare_entry(vcpu, platform) {
+            break Outcome::Stopped(e);
+        }
         let exit = match vcpu.run() {
             Ok(exit) => exit,
             Err(e) => break Outcome::Stopped(e),
         };
         stats.record(exit.code, exit.name);
 
-        if stats.total() > MAX_EXITS {
-            break Outcome::Stopped(alloc::format!("more than {MAX_EXITS} exits"));
-        }
         let step = match exit.kind {
             ExitKind::Cpuid => {
                 let osxsave = vcpu.osxsave();
@@ -255,9 +325,17 @@ pub fn run_guest(vcpu: &mut dyn Vcpu, stats: &mut ExitStats) -> Outcome {
                 regs.rdx = u64::from(g.edx);
                 vcpu.skip_instruction()
             }
-            ExitKind::Hlt => break Outcome::Halted,
-            ExitKind::Io(io) => match handle_io(vcpu.regs(), io, &mut console) {
-                Ok(()) => vcpu.skip_instruction(),
+            ExitKind::Hlt if !vcpu.interrupts_enabled() => break Outcome::Halted,
+            ExitKind::Hlt => vcpu
+                .skip_instruction()
+                .and_then(|()| wait_for_interrupt(platform)),
+            ExitKind::Io(io) => match handle_io(vcpu.regs(), io, platform) {
+                Ok(Effect::Reset) => break Outcome::Reset,
+                Ok(Effect::Line(line)) => {
+                    println!("guest> {line}");
+                    vcpu.skip_instruction()
+                }
+                Ok(Effect::None) => vcpu.skip_instruction(),
                 Err(e) => Err(e),
             },
             ExitKind::Msr { write } => handle_msr(vcpu, write, &mut msrs),
@@ -277,7 +355,8 @@ pub fn run_guest(vcpu: &mut dyn Vcpu, stats: &mut ExitStats) -> Outcome {
             break Outcome::Stopped(e);
         }
     };
-    if let Some(line) = console.flush() {
+    timer::arm(None);
+    if let Some(line) = platform.flush_console() {
         println!("guest> {line}");
     }
     if !msrs.unknown().is_empty() {
@@ -296,6 +375,7 @@ fn handle_msr(vcpu: &mut dyn Vcpu, write: bool, msrs: &mut VirtualMsrs) -> Resul
     let regs = vcpu.regs();
     let msr = regs.rcx as u32;
     let value = (regs.rdx << 32) | (regs.rax & 0xffff_ffff);
+
     let read = match vcpu.msr(msr, write.then_some(value))? {
         MsrAccess::Read(v) => Some(v),
         MsrAccess::Written => None,
@@ -314,20 +394,23 @@ fn handle_msr(vcpu: &mut dyn Vcpu, write: bool, msrs: &mut VirtualMsrs) -> Resul
     vcpu.skip_instruction()
 }
 
-fn handle_io(regs: &mut GuestRegs, io: IoAccess, console: &mut GuestConsole) -> Result<(), String> {
+fn handle_io(
+    regs: &mut GuestRegs,
+    io: IoAccess,
+    platform: &mut Platform,
+) -> Result<Effect, String> {
     if io.string {
         return Err(alloc::format!(
             "string I/O on port {:#x} is not emulated",
             io.port
         ));
     }
+    let tsc = cpu::rdtsc();
     if io.input {
-        let value = u64::from(guest_io::read_port(io.port)) & io.mask();
+        let value = u64::from(platform.read(io.port, io.size, tsc)) & io.mask();
         regs.rax = (regs.rax & !io.mask()) | value;
-    } else if guest_io::is_console_port(io.port) {
-        if let Some(line) = console.push(regs.rax as u8) {
-            println!("guest> {line}");
-        }
+        Ok(Effect::None)
+    } else {
+        Ok(platform.write(io.port, io.size, (regs.rax & io.mask()) as u32, tsc))
     }
-    Ok(())
 }

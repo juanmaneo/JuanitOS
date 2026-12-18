@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: BSD-3-Clause
-//! Silencing the interrupt controllers. The kernel is polled and single-
-//! threaded; the guest gets no devices that interrupt yet. So the two
-//! legacy PICs are fully masked and every local-vector-table entry of
-//! the local APIC is masked. Whatever still arrives (an I/O APIC
-//! redirection the firmware left armed) is acknowledged by
-//! [`end_of_interrupt`] and counted.
+//! The interrupt controllers. The two legacy PICs are fully masked and
+//! every local-vector-table entry of the local APIC is masked; the only
+//! interrupt the kernel arms is its own timer ([`super::timer`]).
+//! Whatever else arrives (an I/O APIC redirection the firmware left
+//! armed) is acknowledged by [`end_of_interrupt`] and counted.
+//!
+//! The local APIC's mode (xAPIC registers in memory, or x2APIC MSRs) is
+//! read once by [`silence`] and kept, since every end of interrupt needs
+//! it.
+
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::cpu::{self, outb};
 
@@ -20,15 +25,20 @@ const APIC_BASE_ENABLE: u64 = 1 << 11;
 /// Local APIC registers (MMIO offsets; x2APIC MSR = 0x800 + offset / 16).
 const LAPIC_EOI: u32 = 0xb0;
 const LAPIC_LVTS: [u32; 7] = [0x2f0, 0x320, 0x330, 0x340, 0x350, 0x360, 0x370];
-const LVT_MASKED: u32 = 1 << 16;
+pub const LVT_MASKED: u32 = 1 << 16;
 
-enum Apic {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Apic {
     None,
     Mmio(u64),
     X2,
 }
 
-fn apic() -> Apic {
+/// The mode [`silence`] found: 0 = none, 1 = x2APIC, else the xAPIC's
+/// page address.
+static MODE: AtomicU64 = AtomicU64::new(0);
+
+fn detect() -> Apic {
     if cpu::cpuid(1, 0).edx & (1 << 9) == 0 {
         return Apic::None;
     }
@@ -43,8 +53,17 @@ fn apic() -> Apic {
     }
 }
 
-fn lapic_read(apic: &Apic, reg: u32) -> u32 {
-    match apic {
+/// The local APIC as [`silence`] found it.
+pub fn apic() -> Apic {
+    match MODE.load(Ordering::Relaxed) {
+        0 => Apic::None,
+        1 => Apic::X2,
+        base => Apic::Mmio(base),
+    }
+}
+
+pub fn lapic_read(reg: u32) -> u32 {
+    match apic() {
         Apic::None => 0,
         // SAFETY: the LAPIC MMIO page is identity-mapped and `reg` is a
         // documented register offset.
@@ -56,8 +75,8 @@ fn lapic_read(apic: &Apic, reg: u32) -> u32 {
     }
 }
 
-fn lapic_write(apic: &Apic, reg: u32, value: u32) {
-    match apic {
+pub fn lapic_write(reg: u32, value: u32) {
+    match apic() {
         Apic::None => {}
         // SAFETY: as in `lapic_read`.
         Apic::Mmio(base) => unsafe {
@@ -75,21 +94,33 @@ pub fn silence() -> &'static str {
         outb(PIC1_DATA, 0xff);
         outb(PIC2_DATA, 0xff);
     }
-    let apic = apic();
+    let found = detect();
+    MODE.store(
+        match found {
+            Apic::None => 0,
+            Apic::X2 => 1,
+            Apic::Mmio(base) => base,
+        },
+        Ordering::Relaxed,
+    );
     for reg in LAPIC_LVTS {
-        let v = lapic_read(&apic, reg);
-        lapic_write(&apic, reg, v | LVT_MASKED);
+        lapic_write(reg, lapic_read(reg) | LVT_MASKED);
     }
-    match apic {
+    match found {
         Apic::None => "PICs masked; no local APIC",
         Apic::Mmio(_) => "PICs masked; local APIC LVTs masked (xAPIC)",
         Apic::X2 => "PICs masked; local APIC LVTs masked (x2APIC)",
     }
 }
 
+/// Acknowledge an interrupt the local APIC delivered.
+pub fn lapic_eoi() {
+    lapic_write(LAPIC_EOI, 0);
+}
+
 /// Acknowledge a hardware interrupt at whichever controller sent it.
 pub fn end_of_interrupt(vector: u64) {
-    lapic_write(&apic(), LAPIC_EOI, 0);
+    lapic_eoi();
     // The PIC's vectors are whatever the firmware programmed; a non-
     // specific EOI to both is harmless when nothing is in service.
     // SAFETY: command ports of the PICs.
