@@ -13,7 +13,7 @@
 #include <sys/utsname.h>
 #include <unistd.h>
 
-int main(void) {
+int main() {
   struct utsname u;
   int fd;
 
@@ -28,7 +28,7 @@ int main(void) {
       close(fd);
     }
   }
-  if (uname(&u) != 0) {
+  if (0 != uname(&u)) {
     perror("uname");
     return 1;
   }

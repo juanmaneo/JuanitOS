@@ -32,6 +32,10 @@
 //! `~/.cache/juanitos/drm-kmod-<tag>/`), the `-DCONFIG_*` set drm-kmod's
 //! `kconfig.mk` gives amd64 and `freebsd/jos_kmsfb` on the include path
 //! (as `kmsfb.mk` does).
+//!
+//! `tools/hv-linux` is a Linux userspace program (the `/init` of jos-hv's
+//! Linux test): it is compiled against the host's C library with the
+//! flags in its own `compile_flags.txt`, which clang-tidy reads by itself.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -56,6 +60,8 @@ const DRM_DIRS: &[&str] = &[
     "freebsd/jos_kmsfb",
     "freebsd/jos_vmsvga",
 ];
+/// Userspace programs, compiled with their own `compile_flags.txt`.
+const USER_DIRS: &[&str] = &["tools/hv-linux"];
 /// What the DRM drivers share, on their include path.
 const KMSFB_DIR: &str = "freebsd/jos_kmsfb";
 /// Directories of `usr/src/sys` a kernel module build includes from: the
@@ -117,8 +123,8 @@ pub fn fmt(root: &Path, fix: bool) -> anyhow::Result<()> {
 }
 
 /// clang-tidy every C file we maintain: the GRUB module with its own
-/// flags and GRUB's headers, the DRM drivers against drm-kmod, the rest as
-/// plain FreeBSD kernel modules.
+/// flags and GRUB's headers, the DRM drivers against drm-kmod, userspace
+/// programs with their own flags, the rest as plain FreeBSD kernel modules.
 pub fn tidy(root: &Path) -> anyhow::Result<()> {
     let files: Vec<PathBuf> = sources(root)?
         .into_iter()
@@ -163,6 +169,9 @@ pub fn tidy(root: &Path) -> anyhow::Result<()> {
         args.push(grub_flag(&include));
         run(root, "clang-tidy", &args)?;
     }
+    if !groups.user.is_empty() {
+        run(root, "clang-tidy", &tidy_args(&groups.user))?;
+    }
     Ok(())
 }
 
@@ -171,6 +180,7 @@ pub fn tidy(root: &Path) -> anyhow::Result<()> {
 struct Groups {
     grub: Vec<PathBuf>,
     drm: Vec<PathBuf>,
+    user: Vec<PathBuf>,
     kmod: Vec<PathBuf>,
 }
 
@@ -182,6 +192,8 @@ impl Groups {
                 g.grub.push(f);
             } else if DRM_DIRS.iter().any(|d| f.starts_with(d)) {
                 g.drm.push(f);
+            } else if USER_DIRS.iter().any(|d| f.starts_with(d)) {
+                g.user.push(f);
             } else {
                 g.kmod.push(f);
             }
@@ -800,12 +812,18 @@ mod tests {
             "freebsd/jos_vmsvga/jos_vmsvga.c",
             "freebsd/jos_kmsfb/jos_kmsfb.c",
             "freebsd/jos_efifb/jos_efifb.c",
+            "tools/hv-linux/init.c",
         ]
         .map(PathBuf::from);
         let g = Groups::of(files.to_vec());
         assert_eq!(g.grub, [files[0].clone()]);
         assert_eq!(g.kmod, [files[1].clone(), files[2].clone()]);
-        assert_eq!(g.drm, files[3..]);
+        assert_eq!(g.drm, files[3..6]);
+        assert_eq!(g.user, [files[6].clone()]);
+        assert!(repo()
+            .join(USER_DIRS[0])
+            .join("compile_flags.txt")
+            .is_file());
         assert_eq!(module_name(&files[3]), "jos_vmsvga");
         assert!(repo().join(KMSFB_DIR).join("jos_kmsfb.h").is_file());
         assert_eq!(module_name(Path::new("alice.c")), "");
