@@ -1208,6 +1208,15 @@ impl Builder<'_> {
     /// system area, with `isoboot` for BIOS and a partition pointing at
     /// the El Torito EFI image for UEFI firmware (which only honours El
     /// Torito on optical media).
+    ///
+    /// Unlike `mkisoimages.sh`, the GPT is whole: the ISO grows by
+    /// [`GPT_TAIL`] bytes for the backup header and table, which the GPT's
+    /// primary header points at. Without them the GPT is damaged, and
+    /// firmware built on Intel's partition driver (EDK II, and the EFI 1.1
+    /// code Apple's descends from) "repairs" it by writing a backup over
+    /// the end of the ISO 9660 data. Only a protective MBR, no hybrid MBR:
+    /// an MBR with real partitions makes a Mac offer the stick as a BIOS
+    /// ("Windows") boot instead of an EFI one. See `docs/mac.md`.
     fn make_hybrid(&self, root: &Path, iso: &Path, bios: bool) -> anyhow::Result<()> {
         let pmbr = root.join(dom0::PMBR.trim_start_matches('/'));
         if !pmbr.is_file() && !self.fs.dry_run {
@@ -1218,13 +1227,16 @@ impl Builder<'_> {
         let out = self
             .runner
             .run_checked("etdump", &["--format", "shell", &iso_s])?;
-        let (esp, capacity) = if self.fs.dry_run {
+        let (esp, size) = if self.fs.dry_run {
             (etdump_efi_entry(&out.stdout).unwrap_or((0, 0)), 0)
         } else {
             let esp = etdump_efi_entry(&out.stdout)
                 .ok_or_else(|| anyhow::anyhow!("{iso_s}: no EFI El Torito entry"))?;
             (esp, std::fs::metadata(iso)?.len())
         };
+        let capacity = size + GPT_TAIL;
+        self.runner
+            .run_checked("truncate", &["-s", &capacity.to_string(), &iso_s])?;
         let img = self.work.join("hybrid.img");
         let isoboot = root.join("boot/isoboot");
         let args = hybrid_args(
@@ -1246,10 +1258,27 @@ impl Builder<'_> {
                 "conv=notrunc",
             ],
         )?;
+        let tail = (capacity / 512).saturating_sub(GPT_TAIL / 512).to_string();
+        self.runner.run_checked(
+            "dd",
+            &[
+                &format!("if={}", Self::s(&img)),
+                &format!("of={iso_s}"),
+                "bs=512",
+                &format!("skip={tail}"),
+                &format!("seek={tail}"),
+                &format!("count={}", GPT_TAIL / 512),
+                "conv=notrunc",
+            ],
+        )?;
         self.fs.remove_file(&img)?;
         Ok(())
     }
 }
+
+/// What the hybrid ISO grows by for the backup GPT (a header and a
+/// 128-entry table: 33 sectors), past the ISO 9660 volume.
+const GPT_TAIL: u64 = 32 * 1024;
 
 /// Cargo's target directory for [`KERNEL_TARGET`], in the repository.
 const KERNEL_TARGET_DIR: &str = "target/kernel";
@@ -1663,8 +1692,12 @@ mod tests {
         assert!(has("pkg -c /work/rootfs update -f"));
         assert!(has("pkg -c /work/rootfs install -y pkg edk2-bhyve"));
         assert!(has("etdump --format shell /work/"));
-        assert!(has("mkimg -s gpt --capacity 0 -b /work/rootfs/boot/pmbr"));
+        assert!(has("truncate -s 32768 /work/"));
+        assert!(has(
+            "mkimg -s gpt --capacity 32768 -b /work/rootfs/boot/pmbr"
+        ));
         assert!(has("bs=32k count=1 conv=notrunc"));
+        assert!(has("bs=512 skip=0 seek=0 count=64 conv=notrunc"));
         // A fresh chroot has no catalogue: update must precede install.
         let update = calls.iter().position(|c| c.contains("update -f")).unwrap();
         let install = calls
@@ -2752,10 +2785,15 @@ mod tests {
         assert!(calls[cd].contains("cdboot"));
         let mkimg = calls.iter().position(|c| c.starts_with("mkimg")).unwrap();
         let w = s.0.join("work");
+        // The ISO grows by 32 KiB for the backup GPT, which goes there.
+        assert_eq!(
+            calls[mkimg - 1],
+            format!("truncate -s 36864 {}", unix(&iso))
+        );
         assert_eq!(
             calls[mkimg],
             format!(
-                "mkimg -s gpt --capacity 4096 -b {r}/boot/pmbr -p freebsd-boot:={r}/boot/isoboot \
+                "mkimg -s gpt --capacity 36864 -b {r}/boot/pmbr -p freebsd-boot:={r}/boot/isoboot \
                  -p efi::8388608:40960 -o {w}/hybrid.img",
                 r = unix(&w.join("rootfs")),
                 w = unix(&w)
@@ -2763,12 +2801,19 @@ mod tests {
         );
         assert!(cd < mkimg);
         assert_eq!(
-            calls[mkimg + 1],
-            format!(
-                "dd if={}/hybrid.img of={} bs=32k count=1 conv=notrunc",
-                unix(&w),
-                unix(&iso)
-            )
+            calls[mkimg + 1..mkimg + 3],
+            [
+                format!(
+                    "dd if={}/hybrid.img of={} bs=32k count=1 conv=notrunc",
+                    unix(&w),
+                    unix(&iso)
+                ),
+                format!(
+                    "dd if={}/hybrid.img of={} bs=512 skip=8 seek=8 count=64 conv=notrunc",
+                    unix(&w),
+                    unix(&iso)
+                )
+            ]
         );
 
         // makefs that wrote no EFI entry is an error, not a silent CD-only ISO.
