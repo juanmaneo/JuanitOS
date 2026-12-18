@@ -34,12 +34,11 @@ cargo xtask fuzz --smoke            # what `cargo xtask ci` runs
 cargo-fuzz needs nightly rustc, so the runs use the nightly pinned in
 `xtask/src/fuzz.rs`, which `cargo xtask fuzz` installs if it is missing.
 Everything else (fmt, clippy, audit) uses the repository's toolchain.
-Builds skip the sanitizers (`-s none`): jos-hv has no `unsafe`, and the
-release profile here keeps overflow checks and debug assertions on.
-That is also why libFuzzer starts with `WARNING: Failed to find function
-"__sanitizer_..."`: there is no sanitizer runtime to hook into.
+Builds use AddressSanitizer (`-s address`), and the release profile keeps
+overflow checks and debug assertions on. Each target starts from the small
+accepted input committed as `corpus/<target>/seed`; everything else the
+fuzzer adds to that directory stays local.
 
 A crash is saved in `artifacts/<target>/`. Replay it with
-`cargo +nightly-2026-11-30 fuzz run -s none <target> <file>`, fix the
-bug in jos-hv and add a unit test that reproduces it there. The corpus
-grows in `corpus/<target>/` and is not committed.
+`cargo +nightly-2026-11-30 fuzz run -s address <target> <file>`, fix the
+bug in jos-hv and add a unit test that reproduces it there.

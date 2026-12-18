@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # What `cargo fuzz` grows: the working corpus, crashes, coverage data.
-/corpus
+# One accepted input per target is committed as `seed`; the rest is local.
+/corpus/*
+!/corpus/*/
+/corpus/*/*
+!/corpus/*/seed
 /artifacts
 /coverage

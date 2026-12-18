@@ -17,6 +17,7 @@ path = [
     "Cargo.lock",
     "crates/*/Cargo.lock",
     "crates/*/fuzz/Cargo.lock",
+    "crates/jos-hv/fuzz/corpus/*/seed",
     "docs/images/*.png",
     "tools/dev/redox-fbuf/trace-*.txt",
 ]

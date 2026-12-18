@@ -7,9 +7,9 @@
 //! cargo-fuzz instruments the build with flags only nightly rustc takes,
 //! so it runs on a pinned nightly ([`TOOLCHAIN`]); everything else about
 //! the fuzz crate (fmt, clippy, audit) uses the repository's toolchain.
-//! Builds use `-s none`: jos-hv forbids `unsafe`, so AddressSanitizer
-//! finds nothing more and only makes the runs five times slower, while
-//! the release profile of the fuzz crate keeps overflow checks and debug
+//! Builds use AddressSanitizer (`-s address`): it supplies the sanitizer
+//! runtime libFuzzer expects and also checks the dependencies, while the
+//! release profile of the fuzz crate keeps overflow checks and debug
 //! assertions on.
 
 use std::path::Path;
@@ -134,7 +134,7 @@ pub fn run(root: &Path, options: &Options) -> anyhow::Result<()> {
             "fuzz".into(),
             "run".into(),
             "-s".into(),
-            "none".into(),
+            "address".into(),
             target.clone(),
             "--".into(),
         ];
@@ -149,7 +149,7 @@ pub fn run(root: &Path, options: &Options) -> anyhow::Result<()> {
         if !st.success() {
             bail!(
                 "fuzz target {target} failed ({st}); the input is in {DIR}/artifacts/{target}/ \
-                 (replay it with `cargo {toolchain} fuzz run -s none {target} <file>`)"
+                 (replay it with `cargo {toolchain} fuzz run -s address {target} <file>`)"
             );
         }
     }
@@ -217,6 +217,11 @@ mod tests {
         }
         for t in &all {
             assert!(dir.join(format!("fuzz_targets/{t}.rs")).is_file(), "{t}");
+            let seed = dir.join(format!("corpus/{t}/seed"));
+            assert!(
+                seed.metadata().is_ok_and(|m| m.len() > 0),
+                "{t} needs a non-empty seed corpus"
+            );
         }
         assert!(targets("").is_err());
         assert!(targets("[[bin]]\npath = \"x.rs\"\n").is_err());
