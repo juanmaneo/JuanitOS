@@ -8,6 +8,8 @@
 #   tools/fetch-freebsd.sh loader        # base.txz -> target/work/freebsd/boot/loader.efi
 #   tools/fetch-freebsd.sh kernel [M..]  # kernel.txz -> target/work/freebsd/boot/kernel/kernel
 #                                        # (and modules M.ko next to it), for jos-hv
+#   tools/fetch-freebsd.sh rescue        # base.txz -> target/work/freebsd/rescue/, the static
+#                                        # tools a jos-hv FreeBSD guest's root image is made of
 #   tools/fetch-freebsd.sh vm            # qcow2 VM image for `jos-release builder`
 #
 # Version/arch default to the release profile (release/juanitos.toml).
@@ -50,6 +52,14 @@ loader)
 	verify "$work/base.txz" "$work/MANIFEST"
 	(cd "$work" && tar -xJf base.txz ./boot/loader.efi ./boot/defaults/loader.conf 2>/dev/null)
 	ls -la "$work/boot/loader.efi" ;;
+rescue)
+	echo "==> FreeBSD $ver $arch /rescue"
+	fetch "$mirror/$arch/$ver/MANIFEST" "$work/MANIFEST"
+	fetch "$mirror/$arch/$ver/base.txz" "$work/base.txz"
+	verify "$work/base.txz" "$work/MANIFEST"
+	# One crunched binary under many hard-linked names.
+	[ -f "$work/rescue/sh" ] || (cd "$work" && tar -xJf base.txz ./rescue 2>/dev/null)
+	ls -la "$work/rescue/rescue" ;;
 kernel)
 	shift
 	echo "==> FreeBSD $ver $arch kernel"
@@ -82,5 +92,5 @@ vm)
 	[ -f "$work/$img" ] || xz -dk "$work/$img.xz"
 	ls -la "$work/$img" ;;
 *)
-	sed -n 2,11p "$0"; exit 2 ;;
+	sed -n 2,13p "$0"; exit 2 ;;
 esac
