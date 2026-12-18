@@ -204,7 +204,12 @@ impl Rtc {
         }
         let unix = self.epoch + i64::try_from(elapsed).unwrap_or(i64::MAX / 2);
         let mut t = DateTime::from_unix(unix);
-        let v = self.decode(value & !PM);
+        // Bit 7 is the PM flag of the hour, and a digit of anything else.
+        let v = self.decode(if self.index == HOURS {
+            value & !PM
+        } else {
+            value
+        });
         match self.index {
             SECONDS => t.second = v,
             MINUTES => t.minute = v,
@@ -212,7 +217,8 @@ impl Rtc {
             HOURS => t.hour = v % 12 + if value & PM != 0 { 12 } else { 0 },
             DAY => t.day = v,
             MONTH => t.month = v,
-            YEAR => t.year = t.year / 100 * 100 + u16::from(v),
+            // The calendar ends with year 65535 (see `from_unix`).
+            YEAR => t.year = (t.year / 100 * 100).saturating_add(u16::from(v)),
             CENTURY => t.year = u16::from(v) * 100 + t.year % 100,
             // The weekday follows from the date; C and D are read-only.
             WEEKDAY | REG_C | REG_D => return,
@@ -337,5 +343,32 @@ mod tests {
         r.write(0x70, 0x40, 0);
         r.write(0x71, 0xab, 0);
         assert_eq!(at(&r, 0x40, 0), 0xab);
+    }
+
+    /// Found by fuzzing (`devices`): setting the year in the last century
+    /// of the calendar overflowed. A guest gets there by writing the day
+    /// register over and over, each write a few months on.
+    #[test]
+    fn the_last_century() {
+        let mut r = Rtc::new(DateTime {
+            year: 65535,
+            ..XMAS
+        });
+        r.write(0x70, YEAR, 0);
+        r.write(0x71, 0x99, 0);
+        assert_eq!(DateTime::from_unix(r.epoch).year, 65535);
+        r.write(0x71, 0x01, 0);
+        assert_eq!(DateTime::from_unix(r.epoch).year, 65501);
+    }
+
+    /// Found with the test above: bit 7 of every value written was taken
+    /// for the hour's PM flag, so the years 80 to 99 could not be set.
+    #[test]
+    fn years_80_to_99() {
+        let mut r = Rtc::new(XMAS);
+        r.write(0x70, YEAR, 0);
+        r.write(0x71, 0x85, 0);
+        assert_eq!(DateTime::from_unix(r.epoch).year, 2085);
+        assert_eq!(at(&r, YEAR, 0), 0x85);
     }
 }
