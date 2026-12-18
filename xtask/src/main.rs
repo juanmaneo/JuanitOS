@@ -10,6 +10,8 @@
 //! cargo xtask test                tests: workspace + jos-boot and jos-hv libs on the host
 //! cargo xtask coverage [--ratchet] [--html]
 //!                                 coverage of the workspace and UEFI libs, gated by coverage.toml
+//! cargo xtask fuzz [target] [--time SECS]
+//!                                 run jos-hv's fuzz targets (cargo-fuzz, pinned nightly)
 //! cargo xtask screenshots         regenerate docs/images (installer, splash)
 //! ```
 //!
@@ -19,6 +21,7 @@
 mod allows;
 mod clang;
 mod coverage;
+mod fuzz;
 mod shell;
 mod spdx;
 
@@ -82,6 +85,10 @@ fn run() -> anyhow::Result<()> {
         Some("lint") => lint(&ctx),
         Some("test") => test(&ctx),
         Some("coverage") => coverage(&ctx, flag("--ratchet"), flag("--html")),
+        Some("fuzz") => fuzz::run(
+            &ctx.root,
+            &fuzz::parse_args(args.get(1..).unwrap_or_default())?,
+        ),
         Some("screenshots") => screenshots(&ctx),
         Some("help") | Some("--help") | Some("-h") | None => {
             print!("{}", HELP);
@@ -94,7 +101,8 @@ fn run() -> anyhow::Result<()> {
 const HELP: &str = "\
 cargo xtask <task> [options] [-- <cargo args>]
 
-  ci                     security audit, fmt, lint, coverage gate, UEFI builds
+  ci                     security audit, fmt, lint, coverage gate, fuzz smoke run,
+                         UEFI builds
   security-audit         RustSec advisories (cargo-audit) and the deny.toml policy
                          (cargo-deny: advisories, licenses, sources) on every lockfile
   fmt [--fix]            check (or apply) rustfmt in all workspaces and clang-format
@@ -110,6 +118,11 @@ cargo xtask <task> [options] [-- <cargo args>]
                          and the jos-boot and jos-hv libraries), checked against
                          coverage.toml;
                          --ratchet raises the floors to the measured values
+  fuzz [target] [--time SECS] [--smoke]
+                         run jos-hv's fuzz targets (all, or one) for SECS seconds each
+                         (default 60) with cargo-fuzz on the pinned nightly; --smoke is
+                         ci's short fixed-seed run; crashes land in
+                         crates/jos-hv/fuzz/artifacts/<target>/
   screenshots            regenerate docs/images (installer pages, boot card)
 ";
 
@@ -156,11 +169,12 @@ fn rel(ctx: &Ctx, dir: &Path) -> String {
     }
 }
 
-/// The workspaces, each with its own Cargo.lock: the host one and the
-/// standalone UEFI ones.
+/// The workspaces, each with its own Cargo.lock: the host one, the
+/// standalone UEFI ones and jos-hv's fuzz targets.
 fn workspaces(ctx: &Ctx) -> Vec<PathBuf> {
     std::iter::once(ctx.root.clone())
         .chain(UEFI_CRATES.iter().map(|dir| ctx.root.join(dir)))
+        .chain(std::iter::once(ctx.root.join(fuzz::DIR)))
         .collect()
 }
 
@@ -227,6 +241,20 @@ fn ci(ctx: &Ctx) -> anyhow::Result<()> {
     // The coverage run is the test run (once, instrumented), the UEFI
     // crates' libraries included.
     coverage(ctx, false, false)?;
+
+    // libFuzzer runs on Linux and macOS only.
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
+        println!("🔍 Fuzzing jos-hv (smoke run)...");
+        fuzz::run(
+            &ctx.root,
+            &fuzz::Options {
+                target: None,
+                budget: fuzz::Budget::Smoke,
+            },
+        )?;
+    } else {
+        println!("⚠️  Skipping the fuzz smoke run (libFuzzer needs Linux or macOS)");
+    }
 
     if has_target(UEFI) {
         println!("🔍 Building UEFI crates...");
@@ -319,6 +347,21 @@ fn lint(ctx: &Ctx) -> anyhow::Result<()> {
     } else {
         println!("note: `rustup target add {UEFI}` to lint the UEFI crates");
     }
+    // The fuzz targets: cargo-fuzz builds them on nightly, but they are
+    // checked on the repository's toolchain like the rest.
+    cargo(
+        ctx,
+        &ctx.root.join(fuzz::DIR),
+        &[
+            "clippy",
+            "--all-targets",
+            "--target",
+            host_target(),
+            "--",
+            "-D",
+            "warnings",
+        ],
+    )?;
     // Their host-side library and its tests are code too: same rules.
     for dir in UEFI_LIB_TESTED {
         cargo(
@@ -608,7 +651,7 @@ mod tests {
         );
         assert_eq!(rel(&ctx, Path::new("/elsewhere")), "/elsewhere");
         let all = workspaces(&ctx);
-        assert_eq!(all.len(), 1 + UEFI_CRATES.len());
+        assert_eq!(all.len(), 2 + UEFI_CRATES.len());
         assert!(all.iter().all(|w| w.join("Cargo.lock").is_file()));
         assert!(ctx.root.join("deny.toml").is_file());
         assert!(require("no-such-subcommand", "nothing").is_err());
