@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! `jos-boot` — the JuanitOS graphical pre-loader.
 //!
-//! Installed as `EFI/BOOT/BOOTX64.EFI`, it paints the boot card on the
+//! Installed as `EFI/BOOT/BOOTX64.EFI` (and, for the Startup Manager of
+//! Intel Macs, as `System/Library/CoreServices/boot.efi`), it paints the boot card on the
 //! firmware framebuffer the instant the machine starts, waits briefly for
 //! a key (any key opens a five-entry menu), then chain-loads FreeBSD's
 //! `EFI/FREEBSD/LOADER.EFI` from the same partition with arguments that
@@ -25,10 +26,10 @@ use core::fmt::Write;
 use core::time::Duration;
 
 use jos_boot::{
-    console_mode_for, countdown_scene, default_entry, load_options, marks_pending,
-    on_countdown_key, Action, ConsoleMode, Countdown, Key, MenuOutcome, MenuState, COUNTDOWN_MS,
-    DEFAULT_ENTRY, ENTRIES, HEADLESS_ARGS, HYPERVISOR_PATH, LOADER_PATH, PENDING_NAME,
-    PENDING_VENDOR,
+    boot_args_entry, console_mode_for, countdown_scene, hotkey_entry, is_apple_firmware,
+    load_options, marks_pending, on_countdown_key, start, Action, ConsoleMode, Countdown, Key,
+    MenuOutcome, MenuState, Start, APPLE_VENDOR, BOOT_ARGS_NAME, COUNTDOWN_MS, DEFAULT_ENTRY,
+    ENTRIES, HEADLESS_ARGS, HYPERVISOR_PATH, LOADER_PATH, PENDING_NAME, PENDING_VENDOR,
 };
 use jos_gfx::scene::{card_origin, Scene, CARD_HEIGHT, CARD_WIDTH};
 use jos_gfx::Image;
@@ -79,6 +80,68 @@ fn set_console_mode(mode: ConsoleMode) {
         let _ = unsafe { ((*this).set_mode)(this, mode.raw()) };
     }
 }
+
+/// `APPLE_KEY_MAP_AGGREGATOR_PROTOCOL` (see
+/// [`jos_boot::KEY_MAP_AGGREGATOR_GUID`]): only Apple's firmware has it.
+#[repr(C)]
+#[unsafe_protocol("5b213447-6e73-4901-a4f1-b864f3b7a172")]
+struct KeyMapAggregator {
+    revision: usize,
+    get_key_strokes: unsafe extern "efiapi" fn(*mut Self, *mut u16, *mut usize, *mut u16) -> Status,
+    contains_key_strokes:
+        unsafe extern "efiapi" fn(*mut Self, u16, usize, *mut u16, bool) -> Status,
+}
+
+/// The entry a Mac hotkey held right now asks for (Command-V, Command-S).
+fn held_hotkey() -> Option<usize> {
+    let handle = boot::get_handle_for_protocol::<KeyMapAggregator>().ok()?;
+    // SAFETY: as in `set_console_mode`: a non-owning look at the interface.
+    let mut km = unsafe {
+        boot::open_protocol::<KeyMapAggregator>(
+            OpenProtocolParams {
+                handle,
+                agent: boot::image_handle(),
+                controller: None,
+            },
+            OpenProtocolAttributes::GetProtocol,
+        )
+    }
+    .ok()?;
+    let this: *mut KeyMapAggregator = &mut *km;
+    let mut modifiers = 0u16;
+    let mut keys = [0u16; 32];
+    let mut count = keys.len();
+    // SAFETY: `this` is the live interface; the firmware writes at most
+    // `count` key codes into `keys` and the modifiers and count back.
+    let status =
+        unsafe { ((*this).get_key_strokes)(this, &mut modifiers, &mut count, keys.as_mut_ptr()) };
+    if status.is_error() {
+        return None;
+    }
+    hotkey_entry(modifiers, keys.get(..count)?)
+}
+
+/// The entry Apple's `boot-args` NVRAM variable asks for (`-v`, `-s`).
+fn boot_args() -> Option<usize> {
+    let name = CString16::try_from(BOOT_ARGS_NAME).ok()?;
+    let mut buf = [0u8; 1024];
+    let (value, _) = runtime::get_variable(&name, &VariableVendor(APPLE_VENDOR), &mut buf).ok()?;
+    boot_args_entry(value)
+}
+
+/// Drop the keystrokes Apple's Startup Manager leaves queued (the Enter or
+/// arrows that chose this volume), so they do not open the menu or skip
+/// the countdown. Bounded: a firmware that never runs dry cannot hang us.
+fn flush_keys() {
+    uefi::system::with_stdin(|input| {
+        let _ = input.reset(false);
+        for _ in 0..64 {
+            if !matches!(input.read_key(), Ok(Some(_))) {
+                break;
+            }
+        }
+    });
+}
 const ERROR_PAUSE: Duration = Duration::from_secs(8);
 
 #[uefi::entry]
@@ -124,22 +187,33 @@ fn error_lines(msg: &str) -> Vec<String> {
 }
 
 fn run() -> Result<(), String> {
+    let apple = is_apple_firmware(&alloc::format!("{}", uefi::system::firmware_vendor()));
+    let hotkey = held_hotkey();
+    let start = start(boot_pending(), hotkey, boot_args());
+    if apple {
+        flush_keys();
+    }
     if boot::get_handle_for_protocol::<GraphicsOutput>().is_err() {
         // Headless machine: nothing to draw on, so do not loop on a
         // "no graphics output" reset; boot the loader on the text console.
         // (Also the UGA-only early Intel Macs, whose loader output needs
-        // the text console.)
-        set_console_mode(console_mode_for(HEADLESS_ARGS));
+        // the text console.) Only a Mac hotkey or boot-args change that.
+        let args = match start.note {
+            Some(_) if start.entry != DEFAULT_ENTRY => {
+                ENTRIES.get(start.entry).map_or(HEADLESS_ARGS, |e| e.args)
+            }
+            _ => HEADLESS_ARGS,
+        };
+        set_console_mode(console_mode_for(args));
         uefi::system::with_stdout(|out| {
             let _ = writeln!(out, "jos-boot: no graphics output, booting {LOADER_PATH}");
         });
-        return chain_load(LOADER_PATH, HEADLESS_ARGS);
+        return chain_load(LOADER_PATH, args);
     }
-    let pending = boot_pending();
     let choice = {
         set_console_mode(ConsoleMode::Graphics);
         let mut screen = Screen::open()?;
-        choose(&mut screen, pending)
+        choose(&mut screen, start)
         // `screen` is dropped here: the GOP protocol must be closed before
         // another image takes the firmware over.
     };
@@ -187,9 +261,12 @@ fn set_boot_pending() {
 }
 
 /// Show the card, open the menu on a key, return the chosen entry.
-fn choose(screen: &mut Screen, pending: bool) -> usize {
-    let default = default_entry(pending);
-    screen.draw_full(&countdown_scene(pending));
+fn choose(screen: &mut Screen, start: Start) -> usize {
+    let default = start.entry;
+    screen.draw_full(&countdown_scene(start.note));
+    if !start.countdown {
+        return default;
+    }
     let mut waited = Duration::ZERO;
     let total = Duration::from_millis(COUNTDOWN_MS);
     while waited < total {
@@ -216,7 +293,7 @@ fn menu(screen: &mut Screen, default: usize) -> usize {
                 MenuOutcome::Choose(i) => {
                     // Show the chosen boot as "in progress" before the
                     // loader blanks the screen.
-                    screen.draw_card(&countdown_scene(false));
+                    screen.draw_card(&countdown_scene(None));
                     return i;
                 }
             }

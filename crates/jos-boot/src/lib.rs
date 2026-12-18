@@ -34,6 +34,17 @@
 //! start, the previous quiet boot died before `rc(8)`, and the default
 //! becomes [`VERBOSE_ENTRY`] with a note on the card. Only userland ever
 //! clears it, so a failing verbose boot stays verbose until one succeeds.
+//!
+//! # On an Intel Mac
+//!
+//! Apple's Startup Manager starts this program as
+//! `System/Library/CoreServices/boot.efi` (see `docs/mac.md`). There it
+//! honours what macOS users already know: Command-V or Command-S held at
+//! the chime boot verbose or single user at once ([`hotkey_entry`], read
+//! through Apple's key map protocol because `SimpleTextInput` only sees
+//! key presses, not held keys), and `sudo nvram boot-args=-v` changes the
+//! default ([`boot_args_entry`]). The keys that chose the volume in the
+//! picker are flushed so they do not open the menu.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -72,6 +83,9 @@ pub const PENDING_NOTE: &str = "The last boot did not finish - booting verbose";
 
 /// The entry booted by default after a quiet boot that never finished.
 pub const VERBOSE_ENTRY: usize = 1;
+
+/// The single-user entry.
+pub const SINGLE_ENTRY: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -297,15 +311,116 @@ impl MenuState {
 }
 
 /// The card shown during the countdown: the first stage is lit, nothing
-/// else; the kernel splash that follows lights the second one. After a
-/// boot that never finished it says why the default is verbose.
-pub fn countdown_scene(pending: bool) -> Scene {
+/// else; the kernel splash that follows lights the second one. `note`
+/// says why the default is not the quiet boot (see [`start`]).
+pub fn countdown_scene(note: Option<&str>) -> Scene {
     let mut scene = Scene::new();
     scene.reach(Stage::Boot);
-    if pending {
-        scene.status = Some(String::from(PENDING_NOTE));
-    }
+    scene.status = note.map(String::from);
     scene
+}
+
+// ---------------------------------------------------------------------
+// Intel Macs (see docs/mac.md)
+
+/// Is this Apple's firmware (`EFI_SYSTEM_TABLE.FirmwareVendor`)?
+pub fn is_apple_firmware(vendor: &str) -> bool {
+    vendor.starts_with("Apple")
+}
+
+/// Vendor GUID of Apple's NVRAM variables (`7C436110-...`, what macOS's
+/// `nvram(8)` reads and writes without a prefix).
+pub const APPLE_VENDOR: Guid = guid!("7c436110-ab2a-4bbb-a880-fe41995c9f82");
+
+/// Apple's kernel arguments variable: `sudo nvram boot-args=-v` in macOS.
+pub const BOOT_ARGS_NAME: &str = "boot-args";
+
+/// The entry Darwin's `boot-args` ask for: `-s` single user, `-v`
+/// verbose. The value is ASCII, sometimes NUL-terminated.
+pub fn boot_args_entry(value: &[u8]) -> Option<usize> {
+    let text = value.split(|&b| b == 0).next().unwrap_or_default();
+    let mut entry = None;
+    for word in text.split(u8::is_ascii_whitespace) {
+        match word {
+            b"-s" => return Some(SINGLE_ENTRY),
+            b"-v" => entry = Some(VERBOSE_ENTRY),
+            _ => {}
+        }
+    }
+    entry
+}
+
+/// `APPLE_KEY_MAP_AGGREGATOR_PROTOCOL`: the keys held down right now, as
+/// Apple's firmware and `boot.efi` read them (OpenCorePkg
+/// `Include/Apple/Protocol/AppleKeyMapAggregator.h`).
+pub const KEY_MAP_AGGREGATOR_GUID: Guid = guid!("5b213447-6e73-4901-a4f1-b864f3b7a172");
+
+/// Left and right Command in an `APPLE_MODIFIER_MAP`.
+pub const APPLE_COMMAND: u16 = 0x08 | 0x80;
+
+/// `APPLE_KEY_CODE`s: the USB HID keyboard page (7) above the usage.
+pub const APPLE_KEY_S: u16 = 0x7016;
+pub const APPLE_KEY_V: u16 = 0x7019;
+
+/// The entry Command-S (single user) or Command-V (verbose), held as the
+/// Mac starts, ask for, as they do for macOS.
+pub fn hotkey_entry(modifiers: u16, keys: &[u16]) -> Option<usize> {
+    if modifiers & APPLE_COMMAND == 0 {
+        None
+    } else if keys.contains(&APPLE_KEY_S) {
+        Some(SINGLE_ENTRY)
+    } else if keys.contains(&APPLE_KEY_V) {
+        Some(VERBOSE_ENTRY)
+    } else {
+        None
+    }
+}
+
+/// How the pre-loader starts: the entry the countdown boots, whether
+/// there is a countdown at all, and what the card says about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Start {
+    pub entry: usize,
+    pub countdown: bool,
+    pub note: Option<&'static str>,
+}
+
+/// Decide [`Start`] from a held Mac hotkey ([`hotkey_entry`]), Apple's
+/// `boot-args` ([`boot_args_entry`]) and the pending mark, in that order.
+/// A held hotkey boots at once: the keys would open the menu otherwise.
+pub fn start(pending: bool, hotkey: Option<usize>, boot_args: Option<usize>) -> Start {
+    let note = |entry: usize, verbose: &'static str, single: &'static str| {
+        Some(if entry == SINGLE_ENTRY {
+            single
+        } else {
+            verbose
+        })
+    };
+    match (hotkey, boot_args) {
+        (Some(entry), _) => Start {
+            entry,
+            countdown: false,
+            note: note(
+                entry,
+                "Command-V held - booting verbose",
+                "Command-S held - booting single user",
+            ),
+        },
+        (None, Some(entry)) => Start {
+            entry,
+            countdown: true,
+            note: note(
+                entry,
+                "boot-args -v - booting verbose",
+                "boot-args -s - booting single user",
+            ),
+        },
+        (None, None) => Start {
+            entry: default_entry(pending),
+            countdown: true,
+            note: pending.then_some(PENDING_NOTE),
+        },
+    }
 }
 
 /// Does `(w, h)` look like a monitor (4:3 … 21:9, landscape) rather than
@@ -496,12 +611,12 @@ mod tests {
 
     #[test]
     fn scenes() {
-        let c = countdown_scene(false);
+        let c = countdown_scene(None);
         assert!(c.is_lit(Stage::Boot));
         assert!(!c.is_lit(Stage::Kernel));
         assert!(c.menu.is_none());
         assert!(c.status.is_none());
-        let p = countdown_scene(true);
+        let p = countdown_scene(Some(PENDING_NOTE));
         assert_eq!(p.status.as_deref(), Some(PENDING_NOTE));
         assert!(p.is_lit(Stage::Boot) && !p.is_lit(Stage::Kernel));
         const { assert!(COUNTDOWN_MS >= 3000) };
@@ -512,6 +627,89 @@ mod tests {
     }
 
     #[test]
+    fn apple_firmware_is_recognised() {
+        assert!(is_apple_firmware("Apple"));
+        assert!(!is_apple_firmware("EDK II"));
+        assert!(!is_apple_firmware("American Megatrends"));
+    }
+
+    #[test]
+    fn darwin_boot_args_pick_an_entry() {
+        assert_eq!(
+            alloc::format!("{APPLE_VENDOR}"),
+            "7c436110-ab2a-4bbb-a880-fe41995c9f82"
+        );
+        assert_eq!(BOOT_ARGS_NAME, "boot-args");
+        assert_eq!(boot_args_entry(b"-v"), Some(VERBOSE_ENTRY));
+        assert_eq!(
+            boot_args_entry(b"debug=0x144 -v\0junk -s"),
+            Some(VERBOSE_ENTRY)
+        );
+        assert_eq!(boot_args_entry(b"-v  -s"), Some(SINGLE_ENTRY));
+        assert_eq!(boot_args_entry(b"-s\t-v"), Some(SINGLE_ENTRY));
+        assert_eq!(boot_args_entry(b"-vx keepsyms=1"), None);
+        assert_eq!(boot_args_entry(b""), None);
+        assert_eq!(ENTRIES[SINGLE_ENTRY].title, "Single user");
+        assert!(ENTRIES[SINGLE_ENTRY].args.split(' ').any(|w| w == "-s"));
+    }
+
+    #[test]
+    fn command_v_and_command_s_work_as_on_macos() {
+        assert_eq!(
+            alloc::format!("{KEY_MAP_AGGREGATOR_GUID}"),
+            "5b213447-6e73-4901-a4f1-b864f3b7a172"
+        );
+        let (left, right) = (0x08, 0x80);
+        assert_eq!(hotkey_entry(left, &[APPLE_KEY_V]), Some(VERBOSE_ENTRY));
+        assert_eq!(
+            hotkey_entry(right, &[0x7004, APPLE_KEY_S]),
+            Some(SINGLE_ENTRY)
+        );
+        assert_eq!(
+            hotkey_entry(left | 0x01, &[APPLE_KEY_V, APPLE_KEY_S]),
+            Some(SINGLE_ENTRY)
+        );
+        // Without Command, or without the letter.
+        assert_eq!(hotkey_entry(0x01 | 0x04, &[APPLE_KEY_V]), None);
+        assert_eq!(hotkey_entry(left, &[0x7004]), None);
+        assert_eq!(hotkey_entry(left, &[]), None);
+    }
+
+    #[test]
+    fn a_held_hotkey_boots_at_once_and_boot_args_change_the_default() {
+        assert_eq!(
+            start(false, None, None),
+            Start {
+                entry: DEFAULT_ENTRY,
+                countdown: true,
+                note: None
+            }
+        );
+        assert_eq!(
+            start(true, None, None),
+            Start {
+                entry: VERBOSE_ENTRY,
+                countdown: true,
+                note: Some(PENDING_NOTE)
+            }
+        );
+        let s = start(true, None, Some(SINGLE_ENTRY));
+        assert_eq!((s.entry, s.countdown), (SINGLE_ENTRY, true));
+        assert_eq!(s.note, Some("boot-args -s - booting single user"));
+        let v = start(false, None, Some(VERBOSE_ENTRY));
+        assert_eq!(v.note, Some("boot-args -v - booting verbose"));
+        let held = start(true, Some(VERBOSE_ENTRY), Some(SINGLE_ENTRY));
+        assert_eq!((held.entry, held.countdown), (VERBOSE_ENTRY, false));
+        assert_eq!(held.note, Some("Command-V held - booting verbose"));
+        let held = start(false, Some(SINGLE_ENTRY), None);
+        assert_eq!(held.note, Some("Command-S held - booting single user"));
+        // Every note fits on the card's status line.
+        for note in [s.note, v.note, held.note, Some(PENDING_NOTE)] {
+            assert!(note.unwrap().len() <= PENDING_NOTE.len());
+        }
+    }
+
+    #[test]
     fn mode_selection_prefers_real_displays() {
         assert!(is_display_like((1920, 1080)));
         assert!(is_display_like((1024, 768)));
@@ -519,6 +717,13 @@ mod tests {
         assert!(!is_display_like((2048, 2048)));
         assert!(!is_display_like((640, 480)));
         assert!(!is_display_like((1080, 1920)));
+        // MacBook Air panels: Core 2 (1280x800), 11" and 13" (2010+), and
+        // the Retina sizes Apple's GOP offers alongside the scaled ones.
+        for panel in [(1280, 800), (1366, 768), (1440, 900), (2560, 1600)] {
+            assert!(is_display_like(panel));
+        }
+        assert!(mode_score((1440, 900)) > mode_score((1280, 800)));
+        assert!(mode_score((2880, 1800)) > mode_score((1440, 900)));
         assert!(mode_score((1920, 1080)) > mode_score((1280, 800)));
         assert!(mode_score((3840, 2160)) > mode_score((2560, 1600)));
         // Above 4K: below every mode that fits, the smallest of them first.
