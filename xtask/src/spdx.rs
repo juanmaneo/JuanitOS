@@ -129,7 +129,7 @@ pub(crate) fn repository_files(root: &Path) -> Option<Vec<String>> {
     )
 }
 
-fn head(path: &Path) -> std::io::Result<String> {
+pub(crate) fn head(path: &Path) -> std::io::Result<String> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
         .take(HEAD_BYTES)

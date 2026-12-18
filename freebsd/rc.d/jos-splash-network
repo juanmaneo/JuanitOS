@@ -17,8 +17,8 @@ rcvar="jos_splash_enable"
 
 load_rc_config jos_splash
 
-: ${jos_splash_enable:="NO"}
-: ${jos_splash_bin:="/usr/local/bin/jos-splash"}
+: "${jos_splash_enable:=NO}"
+: "${jos_splash_bin:=/usr/local/bin/jos-splash}"
 
 start_cmd="jos_splash_network_start"
 stop_cmd="jos_splash_network_stop"

@@ -26,11 +26,11 @@ rcvar="jos_firstboot_enable"
 
 load_rc_config $name
 
-: ${jos_firstboot_enable:="NO"}
-: ${jos_firstboot_bin:="/usr/local/bin/jos-firstboot"}
-: ${jos_firstboot_vt:="9"}
-: ${jos_firstboot_marker:="/var/db/juanitos/firstboot.done"}
-: ${jos_firstboot_log:="/var/log/jos-firstboot.log"}
+: "${jos_firstboot_enable:=NO}"
+: "${jos_firstboot_bin:=/usr/local/bin/jos-firstboot}"
+: "${jos_firstboot_vt:=9}"
+: "${jos_firstboot_marker:=/var/db/juanitos/firstboot.done}"
+: "${jos_firstboot_log:=/var/log/jos-firstboot.log}"
 
 start_cmd="jos_firstboot_start"
 stop_cmd=":"

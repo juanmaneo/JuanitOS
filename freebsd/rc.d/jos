@@ -20,17 +20,17 @@ rcvar="jos_enable"
 
 load_rc_config $name
 
-: ${jos_enable:="NO"}
-: ${jos_config:="/usr/local/etc/juanitos/jos.toml"}
-: ${jos_bin:="/usr/local/bin/jos"}
-: ${jos_serve_enable:="YES"}
-: ${jos_stop_timeout:="20"}
+: "${jos_enable:=NO}"
+: "${jos_config:=/usr/local/etc/juanitos/jos.toml}"
+: "${jos_bin:=/usr/local/bin/jos}"
+: "${jos_serve_enable:=YES}"
+: "${jos_stop_timeout:=20}"
 
 start_cmd="jos_start"
 stop_cmd="jos_stop"
 status_cmd="jos_status"
 
-: ${jos_splash_bin:="/usr/local/bin/jos-splash"}
+: "${jos_splash_bin:=/usr/local/bin/jos-splash}"
 serve_pidfile="/var/run/juanitos/serve.pid"
 
 jos_start()

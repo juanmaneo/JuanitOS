@@ -96,7 +96,7 @@ start)
 	;;
 stop)
 	[ -S "$dir/monitor.sock" ] || { echo "not running"; exit 0; }
-	printf 'system_powerdown\n' | python3 - "$dir/monitor.sock" <<'EOF'
+	python3 - "$dir/monitor.sock" <<'EOF'
 import socket, sys, time
 s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.settimeout(2)
 try: s.recv(4096)

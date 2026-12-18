@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# What shellcheck sees for FreeBSD's /etc/rc.subr (.shellcheckrc points
+# `. /etc/rc.subr` here). It is never run: it only declares the part of
+# the rc.subr(8) interface our rc.d scripts use, so the variables they set
+# for run_rc_command count as read and the ones rc(8) sets for them count
+# as assigned.
+
+# Set by rc(8) when the system goes down ("reboot", "single").
+rc_shutdown=${rc_shutdown-}
+
+load_rc_config() { :; }
+checkyesno() { :; }
+warn() { :; }
+
+run_rc_command()
+{
+	: "${name}" "${rcvar}" "${command}" "${command_args}" "${pidfile}" \
+	  "${start_cmd}" "${start_precmd}" "${stop_cmd}" "${status_cmd}"
+}

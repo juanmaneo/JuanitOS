@@ -6,7 +6,7 @@
 //! cargo xtask ci                  everything CI runs, in order
 //! cargo xtask security-audit      cargo-audit + cargo-deny (deny.toml), all workspaces
 //! cargo xtask fmt [--fix]         rustfmt, all three workspaces; clang-format on the C sources
-//! cargo xtask lint                SPDX tags; no allow(dead_code); clippy -D warnings: host, FreeBSD, UEFI, kernel; clang-tidy on the C sources
+//! cargo xtask lint                SPDX tags; no allow(dead_code); shellcheck; clippy -D warnings: host, FreeBSD, UEFI, kernel; clang-tidy on the C sources
 //! cargo xtask test                tests: workspace + jos-boot lib on the host
 //! cargo xtask coverage [--ratchet] [--html]
 //!                                 line coverage per crate, gated by coverage.toml
@@ -19,6 +19,7 @@
 mod allows;
 mod clang;
 mod coverage;
+mod shell;
 mod spdx;
 
 use std::path::{Path, PathBuf};
@@ -99,7 +100,8 @@ cargo xtask <task> [options] [-- <cargo args>]
   fmt [--fix]            check (or apply) rustfmt in all workspaces and clang-format
                          (LLVM style) on the C sources
   lint                   an SPDX license tag in every file (or REUSE.toml), no silenced
-                         dead-code lints (allow/expect dead_code, unused*), clippy -D warnings
+                         dead-code lints (allow/expect dead_code, unused*), shellcheck on
+                         the shell scripts, clippy -D warnings
                          for host, FreeBSD, UEFI and kernel targets, then clang-tidy on the
                          C sources with the FreeBSD kernel headers
   test                   workspace tests + the jos-boot and jos-hv library tests on the host
@@ -283,6 +285,7 @@ fn security_audit(ctx: &Ctx) -> anyhow::Result<()> {
 fn lint(ctx: &Ctx) -> anyhow::Result<()> {
     spdx::check(&ctx.root)?;
     allows::check(&ctx.root)?;
+    shell::check(&ctx.root)?;
     cargo(
         ctx,
         &ctx.root,

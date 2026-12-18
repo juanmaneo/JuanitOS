@@ -26,9 +26,9 @@ rcvar="jos_login_enable"
 
 load_rc_config $name
 
-: ${jos_login_enable:="NO"}
-: ${jos_login_bin:="/usr/local/bin/jos-greet"}
-: ${jos_login_vt:="9"}
+: "${jos_login_enable:=NO}"
+: "${jos_login_bin:=/usr/local/bin/jos-greet}"
+: "${jos_login_vt:=9}"
 
 pidfile="/var/run/${name}.pid"
 command="/usr/sbin/daemon"

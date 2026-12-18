@@ -92,8 +92,8 @@ key)
 type)
 	printf '%s' "${2:?string}" | fold -w1 | while IFS= read -r c; do
 		case "$c" in
-		' ') k=spc ;; -) k=minus ;; /) k=slash ;; .) k=dot ;; _) k=shift-minus ;;
-		[A-Z]) k="shift-$(printf '%s' "$c" | tr 'A-Z' 'a-z')" ;;
+		' ') k="spc" ;; -) k="minus" ;; /) k="slash" ;; .) k="dot" ;; _) k="shift-minus" ;;
+		[A-Z]) k="shift-$(printf '%s' "$c" | tr '[:upper:]' '[:lower:]')" ;;
 		*) k=$c ;;
 		esac
 		monitor "sendkey $k"; sleep 0.15

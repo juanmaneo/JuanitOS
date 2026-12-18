@@ -308,7 +308,7 @@ cmd_patch() {
 # from sources under DIR (found through the dep-info files), so the next
 # build compiles them again from the patched sources.
 forget_built_from() {
-	for dep in $(grep -ls "$1/" "$work/target/release/deps"/*.d 2>/dev/null); do
+	grep -ls "$1/" "$work/target/release/deps"/*.d 2>/dev/null | while IFS= read -r dep; do
 		hash=$(basename "$dep" .d | sed 's/.*-//')
 		rm -rf "$work/target/release/.fingerprint"/*-"$hash"
 	done
@@ -377,8 +377,7 @@ deporigin() { pkg query '%o' "$1" 2>/dev/null || true; }
 manifest() {
 	name=$1
 	deps=""
-	# shellcheck disable=SC2086
-	ours=$(echo $components)
+	ours=$(printf '%s' "$components" | tr -s '[:space:]' ' ')
 	for d in $(rundeps "$name"); do
 		case " $ours " in
 		*" $d "*) v=$version; o="juanitos/$d" ;;
@@ -437,7 +436,7 @@ package_one() {
 	mkdir -p "$work/meta/$name"
 	manifest "$name" > "$work/meta/$name/+MANIFEST"
 	pkg create -r "$stage" -m "$work/meta/$name" -p "$work/meta/$name.plist" -o "$work/repo"
-	ls -l "$work/repo/$name-$version.pkg" | awk '{print "   " $5 " bytes"}'
+	echo "   $(wc -c < "$work/repo/$name-$version.pkg" | tr -d ' ') bytes"
 }
 
 cmd_package() {

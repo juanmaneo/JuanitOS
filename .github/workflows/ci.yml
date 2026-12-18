@@ -39,6 +39,12 @@ jobs:
           sudo apt-get install -y mtools clang-format-$llvm clang-tidy-$llvm
           sudo ln -sf /usr/bin/clang-format-$llvm /usr/local/bin/clang-format
           sudo ln -sf /usr/bin/clang-tidy-$llvm /usr/local/bin/clang-tidy
+      # shellcheck: the release in .shellcheck-version (Ubuntu's lags
+      # behind); `cargo xtask lint` refuses any other.
+      - run: |
+          v=$(cat .shellcheck-version)
+          curl -fsSL "https://github.com/koalaman/shellcheck/releases/download/v$v/shellcheck-v$v.linux.x86_64.tar.xz" | tar -xJ -C /tmp
+          sudo install "/tmp/shellcheck-v$v/shellcheck" /usr/local/bin/shellcheck
       # The FreeBSD kernel headers clang-tidy compiles against (`cargo
       # xtask lint` fetches src.txz, 250 MB, once per release and keeps
       # the header directories here) and GRUB's, for freebsd/grub.

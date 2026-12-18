@@ -30,8 +30,8 @@ stop_cmd=":"
 
 load_rc_config $name
 
-: ${jos_kms_module:=""}
-: ${jos_kms_fallback:=""}
+: "${jos_kms_module:=}"
+: "${jos_kms_fallback:=}"
 
 # A driver makes /dev/dri/card0 as it attaches; give one that finishes in
 # the background a few seconds.

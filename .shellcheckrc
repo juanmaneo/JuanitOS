@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# shellcheck settings for `cargo xtask lint` (and editors).
+# FreeBSD sh(1) is an ash, like dash: `local` and `test -O` exist.
+shell=dash
+# `. /etc/rc.subr` in rc.d scripts reads tools/shellcheck/etc/rc.subr
+# (relative to the repository root, where xtask runs shellcheck).
+external-sources=true
+source-path=tools/shellcheck

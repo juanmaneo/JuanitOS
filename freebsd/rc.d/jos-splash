@@ -33,9 +33,9 @@ rcvar="jos_splash_enable"
 
 load_rc_config $name
 
-: ${jos_splash_enable:="NO"}
-: ${jos_splash_vt:="10"}
-: ${jos_splash_bin:="/usr/local/bin/jos-splash"}
+: "${jos_splash_enable:=NO}"
+: "${jos_splash_vt:=10}"
+: "${jos_splash_bin:=/usr/local/bin/jos-splash}"
 
 pidfile="/var/run/jos-splash.pid"
 socket="/var/run/jos-splash.sock"

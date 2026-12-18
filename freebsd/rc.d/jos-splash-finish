@@ -17,10 +17,10 @@ rcvar="jos_splash_enable"
 load_rc_config jos_splash
 load_rc_config jos_login
 
-: ${jos_splash_enable:="NO"}
-: ${jos_splash_bin:="/usr/local/bin/jos-splash"}
-: ${jos_login_enable:="NO"}
-: ${jos_login_bin:="/usr/local/bin/jos-greet"}
+: "${jos_splash_enable:=NO}"
+: "${jos_splash_bin:=/usr/local/bin/jos-splash}"
+: "${jos_login_enable:=NO}"
+: "${jos_login_bin:=/usr/local/bin/jos-greet}"
 
 start_cmd="jos_splash_finish_start"
 stop_cmd=":"

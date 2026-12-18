@@ -13,6 +13,7 @@ path = [
     "LICENSE",
     "AUTHORS",
     ".clang-version",
+    ".shellcheck-version",
     "Cargo.lock",
     "crates/*/Cargo.lock",
     "docs/images/*.png",
