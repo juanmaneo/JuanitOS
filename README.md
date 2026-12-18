@@ -10,7 +10,7 @@ A FreeBSD distribution with bhyve, aiming to be like QubesOS for FreeBSD. Inspir
 - **Network through a firewall**: `sys-net` owns the network card, `sys-firewall` is a small Rust unikernel.
 - **Graphical boot, installer and login**, with the COSMIC desktop.
 - **GPU for CUDA**: a Linux `gpu` qube gets the NVIDIA card.
-- **Written in Rust**, down to a [hypervisor kernel](docs/hypervisor.md) that boots from UEFI and runs guests on its own (preview).
+- **Written in Rust**, down to a [hypervisor kernel](docs/hypervisor.md) that boots from UEFI and runs Linux VMs, one per CPU (preview).
 
 ## Screenshots
 
@@ -22,8 +22,8 @@ A FreeBSD distribution with bhyve, aiming to be like QubesOS for FreeBSD. Inspir
 | Choose the disk, or install next to other systems | First-boot wizard: choose the app qubes |
 | ![Login](docs/images/greeter-1-login.png) | ![Desktop](docs/images/cosmic-vmsvga.png) |
 | Login screen | COSMIC desktop |
-| ![Hypervisor](docs/images/hypervisor.png) | |
-| `jos-hv`: the Rust hypervisor kernel running its first guest | |
+| ![Hypervisor](docs/images/hypervisor-smp.png) | ![Hypervisor guest](docs/images/hypervisor.png) |
+| `jos-hv`: four Linux VMs, one per CPU | `jos-hv`: the built-in guest, real mode to long mode |
 
 ## Install
 
