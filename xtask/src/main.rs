@@ -6,7 +6,7 @@
 //! cargo xtask ci                  everything CI runs, in order
 //! cargo xtask security-audit      cargo-audit + cargo-deny (deny.toml), all workspaces
 //! cargo xtask fmt [--fix]         rustfmt, all three workspaces; clang-format on the C sources
-//! cargo xtask lint                SPDX tags; clippy -D warnings: host, FreeBSD, UEFI, kernel; clang-tidy on the C sources
+//! cargo xtask lint                SPDX tags; no allow(dead_code); clippy -D warnings: host, FreeBSD, UEFI, kernel; clang-tidy on the C sources
 //! cargo xtask test                tests: workspace + jos-boot lib on the host
 //! cargo xtask coverage [--ratchet] [--html]
 //!                                 line coverage per crate, gated by coverage.toml
@@ -16,6 +16,7 @@
 //! Extra arguments after `--` go to the underlying cargo commands (e.g.
 //! `cargo xtask ci -- --offline`).
 
+mod allows;
 mod clang;
 mod coverage;
 mod spdx;
@@ -26,7 +27,10 @@ use std::process::Command;
 use anyhow::{bail, Context};
 
 /// Standalone UEFI workspaces (they only build for x86_64-unknown-uefi).
-const UEFI_CRATES: &[&str] = &["crates/jos-boot", "crates/jos-firewall"];
+const UEFI_CRATES: &[&str] = &["crates/jos-boot", "crates/jos-firewall", "crates/jos-hv"];
+
+/// UEFI crates whose `src/lib.rs` is pure logic tested on the host.
+const UEFI_LIB_TESTED: &[&str] = &["crates/jos-boot", "crates/jos-hv"];
 /// Crates that run in the FreeBSD dom0, cross-checked with clippy.
 const DOM0_CRATES: &[&str] = &[
     "juanitos-core",
@@ -94,10 +98,11 @@ cargo xtask <task> [options] [-- <cargo args>]
                          (cargo-deny: advisories, licenses, sources) on every lockfile
   fmt [--fix]            check (or apply) rustfmt in all workspaces and clang-format
                          (LLVM style) on the C sources
-  lint                   an SPDX license tag in every file (or REUSE.toml), clippy -D warnings
+  lint                   an SPDX license tag in every file (or REUSE.toml), no silenced
+                         dead-code lints (allow/expect dead_code, unused*), clippy -D warnings
                          for host, FreeBSD, UEFI and kernel targets, then clang-tidy on the
                          C sources with the FreeBSD kernel headers
-  test                   workspace tests + jos-boot's library tests on the host
+  test                   workspace tests + the jos-boot and jos-hv library tests on the host
   coverage [--ratchet] [--html]
                          line coverage per crate, checked against coverage.toml;
                          --ratchet raises the floors to the measured values
@@ -218,9 +223,8 @@ fn ci(ctx: &Ctx) -> anyhow::Result<()> {
     // The coverage run is the test run (once, instrumented).
     coverage(ctx, false, false)?;
 
-    println!("🔍 Testing jos-boot library...");
-    let boot = ctx.root.join("crates/jos-boot");
-    cargo(ctx, &boot, &["test", "--lib", "--target", host_target()])?;
+    println!("🔍 Testing the UEFI crates' libraries...");
+    uefi_lib_tests(ctx)?;
 
     if has_target(UEFI) {
         println!("🔍 Building UEFI crates...");
@@ -278,6 +282,7 @@ fn security_audit(ctx: &Ctx) -> anyhow::Result<()> {
 
 fn lint(ctx: &Ctx) -> anyhow::Result<()> {
     spdx::check(&ctx.root)?;
+    allows::check(&ctx.root)?;
     cargo(
         ctx,
         &ctx.root,
@@ -309,7 +314,7 @@ fn lint(ctx: &Ctx) -> anyhow::Result<()> {
             )?;
         }
     } else {
-        println!("note: `rustup target add {UEFI}` to lint jos-boot and jos-firewall");
+        println!("note: `rustup target add {UEFI}` to lint the UEFI crates");
     }
     if has_target(KERNEL) {
         let args = ["clippy", "-p", "jos-ventoy-chain", "--target", KERNEL];
@@ -326,8 +331,15 @@ fn lint(ctx: &Ctx) -> anyhow::Result<()> {
 
 fn test(ctx: &Ctx) -> anyhow::Result<()> {
     cargo(ctx, &ctx.root, &["test", "--workspace"])?;
-    let boot = ctx.root.join("crates/jos-boot");
-    cargo(ctx, &boot, &["test", "--lib", "--target", host_target()])
+    uefi_lib_tests(ctx)
+}
+
+fn uefi_lib_tests(ctx: &Ctx) -> anyhow::Result<()> {
+    for dir in UEFI_LIB_TESTED {
+        let dir = ctx.root.join(dir);
+        cargo(ctx, &dir, &["test", "--lib", "--target", host_target()])?;
+    }
+    Ok(())
 }
 
 fn coverage(ctx: &Ctx, ratchet: bool, html: bool) -> anyhow::Result<()> {

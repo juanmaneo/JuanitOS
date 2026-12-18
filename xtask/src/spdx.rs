@@ -106,7 +106,7 @@ pub fn check(root: &Path) -> anyhow::Result<()> {
 }
 
 /// Tracked and untracked, not ignored, files; `None` outside a checkout.
-fn repository_files(root: &Path) -> Option<Vec<String>> {
+pub(crate) fn repository_files(root: &Path) -> Option<Vec<String>> {
     let out = Command::new("git")
         .arg("-C")
         .arg(root)
