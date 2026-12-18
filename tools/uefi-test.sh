@@ -27,6 +27,8 @@
 #   tools/uefi-test.sh boot-hv         # jos-boot's menu -> "Hypervisor kernel" -> jos-hv
 #   tools/uefi-test.sh mac             # the Intel Mac ESP layout (docs/mac.md): jos-boot only
 #                                      # at System/Library/CoreServices/boot.efi, no BOOTX64
+#   tools/uefi-test.sh hv-freebsd [K]  # jos-hv boots FreeBSD kernel K (default: the release's,
+#                                      # from tools/fetch-freebsd.sh kernel), bhyveload-style
 #   tools/uefi-test.sh build           # just (re)build the .efi files and images
 #
 # Everything lands in $JOS_WORK/uefi-test/ (JOS_WORK defaults to
@@ -399,6 +401,28 @@ hv-linux|hv-linux-shot|hv-linux-smp|hv-linux-disk|hv-linux-net)
 		grep -q "guest> .*$found" "$log" || { echo "hv-linux: no '$found' in the kernel log"; exit 1; }
 	done
 	echo "hv-linux: Linux booted to userspace on its APICs and halted" ;;
+hv-freebsd)
+	[ -w /dev/kvm ] || { echo "hv-freebsd needs KVM (/dev/kvm)"; exit 1; }
+	[ -f "$uefi/jos-hv.efi" ] || build
+	kernel=${2:-$work/freebsd/boot/kernel/kernel}
+	[ -f "$kernel" ] || "$here/tools/fetch-freebsd.sh" kernel
+	# The kernel environment, as /boot/loader.conf would set it.
+	conf="$out/LOADER.CONF"
+	printf '%s\n' 'boot_verbose="YES"' 'kern.panic_reboot_wait_time="0"' > "$conf"
+	fat_image "$out/hv-freebsd.img" 64 \
+		"$uefi/jos-hv.efi=EFI/BOOT/BOOTX64.EFI" \
+		"$kernel=EFI/JUANITOS/GUEST/KERNEL" \
+		"$conf=EFI/JUANITOS/GUEST/LOADER.CONF"
+	echo "hv-freebsd: $kernel"
+	RUN_MEM=1024 run hv-freebsd 60 -drive format=raw,file="$out/hv-freebsd.img" \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04
+	# Milestones, in boot order: the kernel's first words, its view of
+	# the CPU and of memory.
+	for want in 'guest> Copyright (c) 1992-' 'guest> CPU: ' 'guest> real memory  = '; do
+		grep -qF "$want" "$log" || { echo "hv-freebsd: no '$want' on the console"; exit 1; }
+	done
+	echo "hv-freebsd: FreeBSD started; its last words:"
+	grep '^guest> ' "$log" | tail -n 5 ;;
 *)
 	sed -n 2,31p "$0"; exit 2 ;;
 esac
