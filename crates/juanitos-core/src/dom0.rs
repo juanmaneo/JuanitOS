@@ -230,6 +230,13 @@ pub const SHUTDOWN_SPLASH_PNG: &str = "/boot/images/juanitos-shutdown.png";
 /// The graphical pre-loader (`crates/jos-boot`), when the release ships it.
 pub const JOS_BOOT_EFI: &str = "/boot/jos-boot.efi";
 
+/// The hypervisor kernel (`crates/jos-hv`), when the release ships it;
+/// `jos-boot`'s "Hypervisor kernel" entry chain-loads it.
+pub const JOS_HV_EFI: &str = "/boot/jos-hv.efi";
+
+/// Where the ESP keeps the hypervisor kernel (`jos_boot::HYPERVISOR_PATH`).
+pub const ESP_HV: &str = "EFI/JUANITOS/JOS-HV.EFI";
+
 /// The `sys-firewall` unikernel boot image (`crates/jos-firewall`), when
 /// the release ships it; `jos create --kernel` points here.
 pub const FIREWALL_IMAGE: &str = "/usr/local/share/juanitos/jos-firewall.img";
@@ -259,7 +266,11 @@ pub const GPTZFSBOOT: &str = "/boot/gptzfsboot";
 /// destination relative to the ESP)`. With the pre-loader available it
 /// becomes the default boot file and FreeBSD's loader moves to its own
 /// directory; without it the loader is the default, as plain FreeBSD does.
-pub fn esp_files(has_jos_boot: bool, has_ia32: bool) -> Vec<(&'static str, &'static str)> {
+pub fn esp_files(
+    has_jos_boot: bool,
+    has_ia32: bool,
+    has_hv: bool,
+) -> Vec<(&'static str, &'static str)> {
     let mut files = vec![(LOADER_EFI, ESP_LOADER)];
     if has_jos_boot {
         files.push((JOS_BOOT_EFI, ESP_DEFAULT));
@@ -269,6 +280,9 @@ pub fn esp_files(has_jos_boot: bool, has_ia32: bool) -> Vec<(&'static str, &'sta
     // jos-boot is x86_64-only: 32-bit firmware gets FreeBSD's loader.
     if has_ia32 {
         files.push((LOADER_IA32_EFI, ESP_IA32));
+    }
+    if has_hv {
+        files.push((JOS_HV_EFI, ESP_HV));
     }
     files
 }
@@ -282,8 +296,8 @@ pub const ESP_SHARED: &str = "EFI/JUANITOS/BOOTX64.EFI";
 /// [`esp_files`] for a shared ESP: the default boot file in
 /// [`ESP_SHARED`], and no 32-bit loader (firmware that old has no other
 /// system to share with).
-pub fn esp_files_shared(has_jos_boot: bool) -> Vec<(&'static str, &'static str)> {
-    esp_files(has_jos_boot, false)
+pub fn esp_files_shared(has_jos_boot: bool, has_hv: bool) -> Vec<(&'static str, &'static str)> {
+    esp_files(has_jos_boot, false, has_hv)
         .into_iter()
         .map(|(src, dst)| (src, if dst == ESP_DEFAULT { ESP_SHARED } else { dst }))
         .collect()
@@ -847,24 +861,27 @@ mod tests {
 
     #[test]
     fn esp_layout_prefers_the_preloader() {
-        let with = esp_files(true, true);
+        let with = esp_files(true, true, true);
         assert!(with.contains(&("/boot/loader.efi", "EFI/FREEBSD/LOADER.EFI")));
         assert!(with.contains(&("/boot/jos-boot.efi", "EFI/BOOT/BOOTX64.EFI")));
         assert!(with.contains(&("/boot/loader_ia32.efi", "EFI/BOOT/BOOTIA32.EFI")));
-        let without = esp_files(false, false);
+        assert!(with.contains(&("/boot/jos-hv.efi", "EFI/JUANITOS/JOS-HV.EFI")));
+        let without = esp_files(false, false, false);
         assert!(without.contains(&("/boot/loader.efi", "EFI/BOOT/BOOTX64.EFI")));
         assert!(!without.iter().any(|(src, _)| *src == JOS_BOOT_EFI));
+        assert!(!without.iter().any(|(src, _)| *src == JOS_HV_EFI));
         assert_eq!(without.len(), 2);
         // Shared with other systems: nothing under EFI/BOOT.
         assert_eq!(
-            esp_files_shared(true),
+            esp_files_shared(true, true),
             [
                 (LOADER_EFI, ESP_LOADER),
-                (JOS_BOOT_EFI, "EFI/JUANITOS/BOOTX64.EFI")
+                (JOS_BOOT_EFI, "EFI/JUANITOS/BOOTX64.EFI"),
+                (JOS_HV_EFI, ESP_HV),
             ]
         );
         assert_eq!(
-            esp_files_shared(false),
+            esp_files_shared(false, false),
             [(LOADER_EFI, ESP_LOADER), (LOADER_EFI, ESP_SHARED)]
         );
     }

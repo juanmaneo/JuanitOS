@@ -61,6 +61,9 @@ pub struct Builder<'a> {
     /// `jos-boot.efi` graphical pre-loader to ship; taken from the UEFI
     /// build output when not given.
     pub boot_efi: Option<PathBuf>,
+    /// `jos-hv.efi` hypervisor kernel to ship; taken from the UEFI build
+    /// output when not given.
+    pub hv_efi: Option<PathBuf>,
     /// `jos_ventoy_chain.o` to link into `geom_ventoy.ko`; taken from the
     /// kernel-target build output when not given.
     pub chain_object: Option<PathBuf>,
@@ -75,7 +78,7 @@ pub const UEFI_TARGET: &str = "x86_64-unknown-uefi";
 
 /// The UEFI crates live outside the host workspace (they only build for
 /// [`UEFI_TARGET`]).
-pub const UEFI_CRATES: &[&str] = &["jos-boot", "jos-firewall"];
+pub const UEFI_CRATES: &[&str] = &["jos-boot", "jos-firewall", "jos-hv"];
 
 /// Rust target of code linked into a kernel module: no SSE, no red zone,
 /// the kernel code model.
@@ -136,6 +139,13 @@ impl<'a> Builder<'a> {
             &self.boot_efi,
             self.uefi_release_dir().join("jos-boot.efi"),
             dom0::JOS_BOOT_EFI,
+        )
+    }
+    fn hv_efi(&self) -> Option<PathBuf> {
+        self.stage1_artifact(
+            &self.hv_efi,
+            self.uefi_release_dir().join("jos-hv.efi"),
+            dom0::JOS_HV_EFI,
         )
     }
     fn firewall_image(&self) -> Option<PathBuf> {
@@ -286,7 +296,7 @@ impl<'a> Builder<'a> {
             ],
         )?;
 
-        self.step("Building UEFI applications (jos-boot, jos-firewall)");
+        self.step("Building UEFI applications (jos-boot, jos-firewall, jos-hv)");
         let target_dir = Self::s(&self.repo.join("target/uefi"));
         for name in UEFI_CRATES {
             let manifest = self.repo.join("crates").join(name).join("Cargo.toml");
@@ -550,6 +560,14 @@ impl<'a> Builder<'a> {
                 .copy(&efi, &root.join(dom0::JOS_BOOT_EFI.trim_start_matches('/')))?,
             None => {
                 println!("   no jos-boot.efi: the ESP will boot loader.efi directly (text boot)")
+            }
+        }
+        match self.hv_efi() {
+            Some(efi) => self
+                .fs
+                .copy(&efi, &root.join(dom0::JOS_HV_EFI.trim_start_matches('/')))?,
+            None => {
+                println!("   no jos-hv.efi: the boot menu's hypervisor entry has nothing to load")
             }
         }
         if let Some(obj) = self.chain_object() {
@@ -826,7 +844,11 @@ impl<'a> Builder<'a> {
         let has_ia32 = root
             .join(dom0::LOADER_IA32_EFI.trim_start_matches('/'))
             .is_file();
-        for (src, dst) in dom0::esp_files(has_jos_boot, has_ia32) {
+        let has_hv = self.hv_efi().is_some()
+            || root
+                .join(dom0::JOS_HV_EFI.trim_start_matches('/'))
+                .is_file();
+        for (src, dst) in dom0::esp_files(has_jos_boot, has_ia32, has_hv) {
             self.fs
                 .copy(&root.join(src.trim_start_matches('/')), &esp_dir.join(dst))?;
         }
@@ -1616,6 +1638,7 @@ mod tests {
             bins: PathBuf::from("/repo/target/release"),
             firewall_image: None,
             boot_efi: Some(PathBuf::from("/repo/target/uefi/jos-boot.efi")),
+            hv_efi: None,
             chain_object: None,
             installed_root: PathBuf::from("/nonexistent"),
         };
@@ -1711,6 +1734,7 @@ mod tests {
             bins: PathBuf::from("/bins"),
             firewall_image: None,
             boot_efi: None,
+            hv_efi: None,
             chain_object: None,
             installed_root: PathBuf::from("/nonexistent"),
         };
@@ -1737,23 +1761,27 @@ mod tests {
             bins: tmp.join("bins"),
             firewall_image: None,
             boot_efi: None,
+            hv_efi: None,
             chain_object: None,
             installed_root: root.clone(),
         };
         // Nothing built, nothing installed: ship without them.
         assert_eq!(b.boot_efi(), None);
+        assert_eq!(b.hv_efi(), None);
         assert_eq!(b.firewall_image(), None);
         assert_eq!(b.chain_object(), None);
 
         // The running dom0's copies are the fallback ...
         let efi = root.join(dom0::JOS_BOOT_EFI.trim_start_matches('/'));
+        let hv = root.join(dom0::JOS_HV_EFI.trim_start_matches('/'));
         let img = root.join(dom0::FIREWALL_IMAGE.trim_start_matches('/'));
         let obj = root.join(dom0::VENTOY_CHAIN_OBJ.trim_start_matches('/'));
-        for p in [&efi, &img, &obj] {
+        for p in [&efi, &hv, &img, &obj] {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, b"x").unwrap();
         }
         assert_eq!(b.boot_efi(), Some(efi));
+        assert_eq!(b.hv_efi(), Some(hv));
         assert_eq!(b.firewall_image(), Some(img));
         assert_eq!(b.chain_object(), Some(obj));
 
@@ -1766,6 +1794,8 @@ mod tests {
         // ... and an explicit flag wins over both.
         b.boot_efi = Some(PathBuf::from("/flag/jos-boot.efi"));
         assert_eq!(b.boot_efi(), Some(PathBuf::from("/flag/jos-boot.efi")));
+        b.hv_efi = Some(PathBuf::from("/flag/jos-hv.efi"));
+        assert_eq!(b.hv_efi(), Some(PathBuf::from("/flag/jos-hv.efi")));
         b.chain_object = Some(PathBuf::from("/flag/jos_ventoy_chain.o"));
         assert_eq!(
             b.chain_object(),
@@ -1815,6 +1845,7 @@ mod tests {
             bins: dir.join("bins"),
             firewall_image: None,
             boot_efi: None,
+            hv_efi: None,
             chain_object: None,
             installed_root: dir.join("root"),
         }
@@ -1971,7 +2002,10 @@ mod tests {
         let b = real_builder(&m, &profile, &s.0);
         b.bins().unwrap();
         let calls = m.calls();
-        assert_eq!(calls.iter().filter(|c| c.contains(UEFI_TARGET)).count(), 2);
+        assert_eq!(
+            calls.iter().filter(|c| c.contains(UEFI_TARGET)).count(),
+            UEFI_CRATES.len()
+        );
         // No jos-firewall.efi was produced, so no firewall image either.
         assert!(!calls.iter().any(|c| c.starts_with("makefs")), "{calls:?}");
 
@@ -2389,12 +2423,14 @@ mod tests {
         let dist = root.join(dom0::DIST_DIR.trim_start_matches('/'));
         assert!(dist.join(dom0::DIST_TARBALL).is_file());
         assert!(root.join("etc/rc.local").is_file());
-        // No jos-boot.efi anywhere: the ESP boots FreeBSD's loader.
+        // No jos-boot.efi anywhere: the ESP boots FreeBSD's loader. No
+        // jos-hv.efi either: nothing under EFI/JUANITOS.
         let esp = s.0.join("work/efiboot");
         assert_eq!(
             std::fs::read(esp.join(dom0::ESP_DEFAULT)).unwrap(),
             b"loader"
         );
+        assert!(!esp.join(dom0::ESP_HV).exists());
         // No boot/cdboot in the root: UEFI only.
         let cd = m
             .calls()
@@ -2684,7 +2720,12 @@ mod tests {
         let b = real_builder(&m, &profile, &s.0);
         s.put("work/juanitos-dom0.txz", b"tarball");
         s.put("work/MANIFEST", b"manifest");
-        for f in [dom0::LOADER_EFI, dom0::LOADER_IA32_EFI, dom0::PMBR] {
+        for f in [
+            dom0::LOADER_EFI,
+            dom0::LOADER_IA32_EFI,
+            dom0::JOS_HV_EFI,
+            dom0::PMBR,
+        ] {
             s.put(&format!("work/rootfs{f}"), b"x");
         }
         s.put("work/rootfs/boot/cdboot", b"x");
@@ -2693,8 +2734,15 @@ mod tests {
         b.iso_build().unwrap();
 
         assert!(s.0.join("work/efiboot").join(dom0::ESP_IA32).is_file());
+        // The hypervisor kernel rides along where jos-boot's entry loads it.
+        assert!(s.0.join("work/efiboot").join(dom0::ESP_HV).is_file());
         let rootfs = s.0.join("work/rootfs");
-        for f in [dom0::ESP_DEFAULT, dom0::ESP_IA32, dom0::ESP_LOADER] {
+        for f in [
+            dom0::ESP_DEFAULT,
+            dom0::ESP_IA32,
+            dom0::ESP_LOADER,
+            dom0::ESP_HV,
+        ] {
             assert!(f.starts_with("EFI/"), "{f}");
             assert!(rootfs.join(f).is_file(), "{f}");
         }

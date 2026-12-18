@@ -204,6 +204,10 @@ struct BuildArgs {
     /// `bins` built in <repo>/target/uefi, if any).
     #[arg(long)]
     boot_efi: Option<PathBuf>,
+    /// Ship this jos-hv.efi hypervisor kernel (default: the one `bins`
+    /// built in <repo>/target/uefi, if any).
+    #[arg(long)]
+    hv_efi: Option<PathBuf>,
     /// Link this jos_ventoy_chain.o into geom_ventoy.ko (default: the one
     /// `bins` built in <repo>/target/kernel, if any).
     #[arg(long)]
@@ -309,6 +313,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             .unwrap_or_else(|| repo.join("target/release")),
         firewall_image: args.firewall_image.clone(),
         boot_efi: args.boot_efi.clone(),
+        hv_efi: args.hv_efi.clone(),
         chain_object: args.chain_object.clone(),
         installed_root: PathBuf::from("/"),
     };
@@ -316,6 +321,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         bins: None,
         firewall_image: None,
         boot_efi: None,
+        hv_efi: None,
         chain_object: None,
     };
 

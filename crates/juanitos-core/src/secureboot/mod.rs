@@ -34,9 +34,14 @@ pub const ESP_MOUNT: &str = "/boot/efi";
 pub const ESP_KEYS: &str = "EFI/JUANITOS/keys";
 /// The boot files JuanitOS puts on an ESP (its own, or one shared with
 /// other systems), under the ESP's root.
-pub const ESP_IMAGES: [&str; 3] = [dom0::ESP_DEFAULT, dom0::ESP_SHARED, dom0::ESP_LOADER];
+pub const ESP_IMAGES: [&str; 4] = [
+    dom0::ESP_DEFAULT,
+    dom0::ESP_SHARED,
+    dom0::ESP_LOADER,
+    dom0::ESP_HV,
+];
 /// Where those files come from: what an ESP file must match to be signed.
-const SOURCES: [&str; 2] = [dom0::JOS_BOOT_EFI, dom0::LOADER_EFI];
+const SOURCES: [&str; 3] = [dom0::JOS_BOOT_EFI, dom0::LOADER_EFI, dom0::JOS_HV_EFI];
 /// What each key has: its private key, certificate (PEM and DER), the
 /// signature list and the signed write.
 const KEY_FILES: [&str; 5] = ["key", "crt", "cer", "esl", "auth"];

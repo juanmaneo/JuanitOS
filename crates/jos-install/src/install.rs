@@ -824,10 +824,13 @@ impl<'a> Installer<'a> {
         let has_ia32 = self
             .target_path(dom0::LOADER_IA32_EFI.trim_start_matches('/'))
             .is_file();
+        let has_hv = self
+            .target_path(dom0::JOS_HV_EFI.trim_start_matches('/'))
+            .is_file();
         let files = if shared {
-            dom0::esp_files_shared(has_jos_boot)
+            dom0::esp_files_shared(has_jos_boot, has_hv)
         } else {
-            dom0::esp_files(has_jos_boot, has_ia32)
+            dom0::esp_files(has_jos_boot, has_ia32, has_hv)
         };
         let result = (|| {
             for (src, dst) in files {
@@ -1222,6 +1225,7 @@ mod tests {
         let dir = scratch("alongside");
         let p = alongside(real_plan(&dir));
         std::fs::write(dir.join("target/boot/jos-boot.efi"), b"boot").unwrap();
+        std::fs::write(dir.join("target/boot/jos-hv.efi"), b"hv").unwrap();
         std::fs::write(dir.join("target/boot/loader_ia32.efi"), b"ia32").unwrap();
         let m = MockRunner::new()
             .respond(
@@ -1244,6 +1248,7 @@ mod tests {
         let esp = dir.join("target/boot/efi");
         assert!(esp.join(dom0::ESP_SHARED).is_file());
         assert!(esp.join(dom0::ESP_LOADER).is_file());
+        assert!(esp.join(dom0::ESP_HV).is_file());
         assert!(!esp.join("EFI/BOOT").exists(), "the other systems' default");
         let tail = &calls[calls.len() - 3..];
         assert_eq!(
