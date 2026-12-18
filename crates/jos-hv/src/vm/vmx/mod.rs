@@ -731,6 +731,14 @@ impl Vcpu for VmxVcpu {
         w(GUEST_RSP, value)
     }
 
+    fn rflags(&self) -> u64 {
+        r(GUEST_RFLAGS).unwrap_or(0x2)
+    }
+
+    fn set_rflags(&mut self, value: u64) -> Result<(), String> {
+        w(GUEST_RFLAGS, value)
+    }
+
     fn paging(&self) -> Paging {
         let field = |f: u64| r(f).unwrap_or(0);
         // The values the CPU translates with (the fixed bits VMX adds

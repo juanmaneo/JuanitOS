@@ -162,6 +162,8 @@ pub trait Vcpu {
     fn advance(&mut self, len: u64) -> Result<(), String>;
     fn rsp(&self) -> u64;
     fn set_rsp(&mut self, value: u64) -> Result<(), String>;
+    fn rflags(&self) -> u64;
+    fn set_rflags(&mut self, value: u64) -> Result<(), String>;
     /// What translates the guest's linear addresses.
     fn paging(&self) -> Paging;
     /// The linear address of the instruction that exited, and the kind
@@ -474,6 +476,27 @@ fn handle_mmio(
             platform.mmio_write(gpa, size, value, cpu::rdtsc());
         }
         Access::WriteImm { value, size } => platform.mmio_write(gpa, size, value, cpu::rdtsc()),
+        Access::Alu {
+            op,
+            size,
+            other,
+            to_memory,
+        } => {
+            let mem = platform.mmio_read(gpa, size, cpu::rdtsc());
+            let reg_full = match other {
+                mmio::Operand::Reg(r) => read_gpr(vcpu, r.index),
+                mmio::Operand::Imm(_) => 0,
+            };
+            let effect = mmio::alu_effect(op, size, other, to_memory, mem, reg_full);
+            if let Some(value) = effect.memory {
+                platform.mmio_write(gpa, size, value, cpu::rdtsc());
+            }
+            if let Some((index, value)) = effect.register {
+                write_gpr(vcpu, index, value)?;
+            }
+            let rflags = (vcpu.rflags() & !mmio::STATUS_FLAGS) | effect.flags;
+            vcpu.set_rflags(rflags)?;
+        }
     }
     vcpu.advance(u64::from(insn.len))
 }

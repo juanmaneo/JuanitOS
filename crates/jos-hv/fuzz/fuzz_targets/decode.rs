@@ -2,8 +2,10 @@
 //! The MMIO instruction decoder on arbitrary bytes, in all three code
 //! sizes, checked against iced-x86: every instruction it accepts must be
 //! the one the reference decodes (length, operands, sizes, immediate),
-//! and every load or store it claims to cover must be accepted. The
-//! register arithmetic of the emulated access runs on what it decoded.
+//! and every load, store or arithmetic on memory it claims to cover must
+//! be accepted. The register arithmetic of the emulated access runs on
+//! what it decoded, and the flags of emulated arithmetic are checked
+//! against Rust's own overflowing operations.
 //! Also: the exit qualifications of I/O and control-register exits.
 
 #![no_main]
@@ -11,7 +13,7 @@
 use arbitrary::Arbitrary;
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 use jos_hv::decode::{self, CrAccess, CrAccessKind, IoAccess};
-use jos_hv::mmio::{self, Access, Mode, Reg};
+use jos_hv::mmio::{self, Access, AluOp, Mode, Operand, Reg};
 use libfuzzer_sys::fuzz_target;
 
 #[derive(Arbitrary, Debug)]
@@ -132,7 +134,84 @@ fn check(input: &Input, mode: Mode, insn: mmio::Instruction) {
             assert!(matches!(size, 1 | 2 | 4 | 8));
             assert!(size == 8 || value <= mask(size));
         }
+        Access::Alu {
+            op,
+            size,
+            other,
+            to_memory,
+        } => {
+            assert!(matches!(size, 1 | 2 | 4 | 8));
+            match other {
+                Operand::Reg(r) => valid_reg(r, size),
+                Operand::Imm(_) => assert!(to_memory, "an immediate destination"),
+            }
+            let e = mmio::alu_effect(op, size, other, to_memory, input.value, full);
+            let b = match other {
+                Operand::Reg(r) => mmio::reg_value(full, r, size),
+                Operand::Imm(v) => v,
+            };
+            let (x, y) = if to_memory {
+                (input.value, b)
+            } else {
+                (b, input.value)
+            };
+            let (result, flags) = reference_alu(op, size, x, y);
+            assert_eq!(e.flags, flags, "{op:?} {size} {x:#x} {y:#x}");
+            assert_eq!(e.flags & !mmio::STATUS_FLAGS, 0);
+            match (op.writes(), to_memory, other) {
+                (false, _, _) => assert_eq!((e.memory, e.register), (None, None)),
+                (true, true, _) => assert_eq!((e.memory, e.register), (Some(result), None)),
+                (true, false, Operand::Reg(r)) => {
+                    assert_eq!(e.memory, None);
+                    let new = mmio::load(full, r, result, size, size, false);
+                    assert_eq!(e.register, Some((r.index, new)));
+                    assert_eq!(mmio::reg_value(new, r, size), result);
+                }
+                (true, false, Operand::Imm(_)) => {}
+            }
+        }
     }
+}
+
+/// `x op y` on `size` bytes and its status flags, from Rust's
+/// overflowing arithmetic at that width.
+fn reference_alu(op: AluOp, size: u8, x: u64, y: u64) -> (u64, u64) {
+    let bits = 8 * u32::from(size);
+    let (x, y) = (x & mask(size), y & mask(size));
+    // Signed values of the width, for the overflow flag.
+    let signed = |v: u64| ((v << (64 - bits)) as i64) >> (64 - bits);
+    let in_range = |v: i128| v >= -(1i128 << (bits - 1)) && v < (1i128 << (bits - 1));
+    let (result, cf, of, af) = match op {
+        AluOp::Add => {
+            let wide = u128::from(x) + u128::from(y);
+            let sum = i128::from(signed(x)) + i128::from(signed(y));
+            (
+                wide as u64 & mask(size),
+                wide >> bits != 0,
+                !in_range(sum),
+                (x & 0xf) + (y & 0xf) > 0xf,
+            )
+        }
+        AluOp::Sub | AluOp::Cmp => {
+            let diff = i128::from(signed(x)) - i128::from(signed(y));
+            (
+                x.wrapping_sub(y) & mask(size),
+                x < y,
+                !in_range(diff),
+                (x & 0xf) < (y & 0xf),
+            )
+        }
+        AluOp::Or => (x | y, false, false, false),
+        AluOp::And | AluOp::Test => (x & y, false, false, false),
+        AluOp::Xor => (x ^ y, false, false, false),
+    };
+    let pf = (result & 0xff).count_ones() % 2 == 0;
+    let zf = result == 0;
+    let sf = signed(result) < 0;
+    let flags = [(cf, 0), (pf, 2), (af, 4), (zf, 6), (sf, 7), (of, 11)]
+        .iter()
+        .fold(0, |f, &(set, bit)| f | (u64::from(set) << bit));
+    (result, flags)
 }
 
 /// The reference decoding, if the bytes are a valid instruction.
@@ -146,13 +225,29 @@ fn is_gpr(r: Register) -> bool {
     r.is_gpr8() || r.is_gpr16() || r.is_gpr32() || r.is_gpr64()
 }
 
-/// A move between a general-purpose register (or an immediate) and
-/// memory: what the decoder promises to cover.
+/// The arithmetic the decoder emulates on memory, by mnemonic.
+fn alu_op(m: Mnemonic) -> Option<AluOp> {
+    Some(match m {
+        Mnemonic::Add => AluOp::Add,
+        Mnemonic::Or => AluOp::Or,
+        Mnemonic::And => AluOp::And,
+        Mnemonic::Sub => AluOp::Sub,
+        Mnemonic::Xor => AluOp::Xor,
+        Mnemonic::Cmp => AluOp::Cmp,
+        Mnemonic::Test => AluOp::Test,
+        _ => return None,
+    })
+}
+
+/// A move or arithmetic between a general-purpose register (or an
+/// immediate) and memory: what the decoder promises to cover.
 fn covered(r: &Instruction) -> bool {
-    matches!(
+    let mov = matches!(
         r.mnemonic(),
         Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx
-    ) && r.op_count() == 2
+    );
+    (mov || alu_op(r.mnemonic()).is_some())
+        && r.op_count() == 2
         && match (r.op0_kind(), r.op1_kind()) {
             (OpKind::Memory, OpKind::Register) => is_gpr(r.op1_register()),
             (OpKind::Register, OpKind::Memory) => is_gpr(r.op0_register()),
@@ -164,7 +259,13 @@ fn covered(r: &Instruction) -> bool {
 fn is_immediate(k: OpKind) -> bool {
     matches!(
         k,
-        OpKind::Immediate8 | OpKind::Immediate16 | OpKind::Immediate32 | OpKind::Immediate32to64
+        OpKind::Immediate8
+            | OpKind::Immediate16
+            | OpKind::Immediate32
+            | OpKind::Immediate32to64
+            | OpKind::Immediate8to16
+            | OpKind::Immediate8to32
+            | OpKind::Immediate8to64
     )
 }
 
@@ -209,6 +310,28 @@ fn compare(insn: mmio::Instruction, r: &Instruction) {
             assert!(is_immediate(r.op1_kind()), "{code:?}");
             assert_eq!(usize::from(size), mem_size, "{code:?}");
             assert_eq!(value, r.immediate(1), "{code:?}");
+        }
+        Access::Alu {
+            op,
+            size,
+            other,
+            to_memory,
+        } => {
+            assert_eq!(Some(op), alu_op(r.mnemonic()), "{code:?}");
+            assert_eq!(usize::from(size), mem_size, "{code:?}");
+            let (mem, reg) = if to_memory { (0, 1) } else { (1, 0) };
+            assert_eq!(r.op_kind(mem), OpKind::Memory, "{code:?}");
+            match other {
+                Operand::Reg(o) => {
+                    assert_eq!(r.op_kind(reg), OpKind::Register, "{code:?}");
+                    assert_eq!(usize::from(size), r.op_register(reg).size(), "{code:?}");
+                    assert_eq!(o, gpr(r.op_register(reg)), "{code:?}");
+                }
+                Operand::Imm(v) => {
+                    assert!(is_immediate(r.op1_kind()), "{code:?}");
+                    assert_eq!(v & mask(size), r.immediate(1) & mask(size), "{code:?}");
+                }
+            }
         }
     }
 }

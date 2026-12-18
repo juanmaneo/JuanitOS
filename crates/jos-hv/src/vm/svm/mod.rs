@@ -324,6 +324,15 @@ impl Vcpu for SvmVcpu {
         Ok(())
     }
 
+    fn rflags(&self) -> u64 {
+        self.field(RFLAGS)
+    }
+
+    fn set_rflags(&mut self, value: u64) -> Result<(), String> {
+        self.set_field(RFLAGS, value);
+        Ok(())
+    }
+
     fn paging(&self) -> Paging {
         Paging {
             cr0: self.field(CR0),

@@ -9,7 +9,11 @@
 //! of an immediate to memory (C6, C7), the accumulator forms with a
 //! direct address (A0-A3), and `movzx`/`movsx` from memory (0F B6, B7,
 //! BE, BF), with every legacy prefix and REX, in 16-, 32- and 64-bit
-//! code. Anything else is reported, not guessed at.
+//! code; and the arithmetic and logic instructions that read or
+//! read-modify-write a device register in place (`add`, `or`, `and`,
+//! `sub`, `xor`, `cmp` in both directions and with immediates, `test`),
+//! with the flags they leave ([`alu`]). Anything else is reported, not
+//! guessed at.
 
 use alloc::string::String;
 
@@ -47,6 +51,89 @@ pub enum Access {
     WriteReg { src: Reg, size: u8 },
     /// Write `size` bytes of an immediate.
     WriteImm { value: u64, size: u8 },
+    /// `op` on `size` bytes of the device register and `other`: into the
+    /// device register (`to_memory`) or into `other`, which is then a
+    /// register; `cmp` and `test` only set the flags.
+    Alu {
+        op: AluOp,
+        size: u8,
+        other: Operand,
+        to_memory: bool,
+    },
+}
+
+/// The arithmetic and logic operations emulated on device memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AluOp {
+    Add,
+    Or,
+    And,
+    Sub,
+    Xor,
+    Cmp,
+    Test,
+}
+
+impl AluOp {
+    /// Group 1 (opcodes 00-3B, 80-83) by its 3-bit number; `adc` and
+    /// `sbb` (which read the carry) are not emulated.
+    fn group1(n: u8) -> Result<Self, String> {
+        match n {
+            0 => Ok(AluOp::Add),
+            1 => Ok(AluOp::Or),
+            4 => Ok(AluOp::And),
+            5 => Ok(AluOp::Sub),
+            6 => Ok(AluOp::Xor),
+            7 => Ok(AluOp::Cmp),
+            _ => Err(alloc::format!("adc/sbb (group 1 /{n})")),
+        }
+    }
+
+    /// Whether the result goes anywhere (`cmp` and `test` only set flags).
+    pub fn writes(self) -> bool {
+        !matches!(self, AluOp::Cmp | AluOp::Test)
+    }
+}
+
+/// The operand next to the device register.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operand {
+    Reg(Reg),
+    Imm(u64),
+}
+
+/// The status flags of RFLAGS the ALU sets: CF, PF, AF, ZF, SF, OF.
+pub const STATUS_FLAGS: u64 = 1 | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 11);
+
+/// `a op b` on `size` bytes: the result (masked to `size`) and the
+/// status flags it sets (the bits of [`STATUS_FLAGS`]; logic operations
+/// clear CF, OF and the undefined AF).
+pub fn alu(op: AluOp, size: u8, a: u64, b: u64) -> (u64, u64) {
+    let mask = size_mask(size);
+    let sign = 1u64 << (8 * u32::from(size) - 1);
+    let (a, b) = (a & mask, b & mask);
+    let (result, carry, overflow) = match op {
+        AluOp::Add => {
+            let r = a.wrapping_add(b) & mask;
+            (r, r < a, (a ^ r) & (b ^ r) & sign != 0)
+        }
+        AluOp::Sub | AluOp::Cmp => {
+            let r = a.wrapping_sub(b) & mask;
+            (r, a < b, (a ^ b) & (a ^ r) & sign != 0)
+        }
+        AluOp::Or => (a | b, false, false),
+        AluOp::And | AluOp::Test => (a & b, false, false),
+        AluOp::Xor => (a ^ b, false, false),
+    };
+    let arith = matches!(op, AluOp::Add | AluOp::Sub | AluOp::Cmp);
+    let mut flags = 0;
+    flags |= u64::from(carry);
+    flags |= u64::from((result as u8).count_ones().is_multiple_of(2)) << 2;
+    flags |= u64::from(arith && (a ^ b ^ result) & 0x10 != 0) << 4;
+    flags |= u64::from(result == 0) << 6;
+    flags |= u64::from(result & sign != 0) << 7;
+    flags |= u64::from(overflow) << 11;
+    (result, flags)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,11 +305,7 @@ pub fn decode(bytes: &[u8], mode: Mode) -> Result<Instruction, String> {
             // A 64-bit move takes a sign-extended 32-bit immediate.
             let imm_size = size.min(4);
             let raw = c.imm(usize::from(imm_size))?;
-            let value = if size == 8 {
-                raw as u32 as i32 as i64 as u64
-            } else {
-                raw
-            };
+            let value = if size == 8 { sign_extend(raw, 4) } else { raw };
             Access::WriteImm { value, size }
         }
         0xa0..=0xa3 => {
@@ -237,6 +320,63 @@ pub fn decode(bytes: &[u8], mode: Mode) -> Result<Instruction, String> {
                 }
             } else {
                 Access::WriteReg { src: rax, size }
+            }
+        }
+        // Group 1 with a register: op Eb,Gb / Ev,Gv (to memory), op
+        // Gb,Eb / Gv,Ev (to the register).
+        0x00..=0x3b if opcode & 7 < 4 => {
+            let op = AluOp::group1(opcode >> 3)?;
+            let size = if opcode & 1 == 0 { 1 } else { opsize };
+            let modrm = c.next()?;
+            skip_memory_operand(&mut c, modrm, addr_size)?;
+            Access::Alu {
+                op,
+                size,
+                other: Operand::Reg(reg_of(modrm, size)),
+                to_memory: opcode & 2 == 0,
+            }
+        }
+        // Group 1 with an immediate: 80 Eb,Ib; 81 Ev,Iz; 83 Ev,Ib; and
+        // 82, 80's alias outside 64-bit code.
+        0x80..=0x83 if opcode != 0x82 || mode != Mode::Bits64 => {
+            let size = if opcode & 1 == 0 { 1 } else { opsize };
+            let modrm = c.next()?;
+            let op = AluOp::group1((modrm >> 3) & 7)?;
+            skip_memory_operand(&mut c, modrm, addr_size)?;
+            let imm_size = if opcode == 0x81 { size.min(4) } else { 1 };
+            Access::Alu {
+                op,
+                size,
+                other: Operand::Imm(sign_extend(c.imm(usize::from(imm_size))?, imm_size)),
+                to_memory: true,
+            }
+        }
+        // test Eb,Gb / Ev,Gv.
+        0x84 | 0x85 => {
+            let size = if opcode == 0x84 { 1 } else { opsize };
+            let modrm = c.next()?;
+            skip_memory_operand(&mut c, modrm, addr_size)?;
+            Access::Alu {
+                op: AluOp::Test,
+                size,
+                other: Operand::Reg(reg_of(modrm, size)),
+                to_memory: true,
+            }
+        }
+        // Group 3 /0 (and its alias /1): test Eb,Ib / Ev,Iz.
+        0xf6 | 0xf7 => {
+            let size = if opcode == 0xf6 { 1 } else { opsize };
+            let modrm = c.next()?;
+            if (modrm >> 3) & 6 != 0 {
+                return Err(alloc::format!("opcode {opcode:#x} /{}", (modrm >> 3) & 7));
+            }
+            skip_memory_operand(&mut c, modrm, addr_size)?;
+            let imm_size = size.min(4);
+            Access::Alu {
+                op: AluOp::Test,
+                size,
+                other: Operand::Imm(sign_extend(c.imm(usize::from(imm_size))?, imm_size)),
+                to_memory: true,
             }
         }
         0x0f => {
@@ -270,6 +410,59 @@ fn is_legacy_prefix(b: u8) -> bool {
         b,
         0x66 | 0x67 | 0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0xf0 | 0xf2 | 0xf3
     )
+}
+
+/// What an [`Access::Alu`] does, once the device register has been read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AluEffect {
+    /// The value to write back to the device register.
+    pub memory: Option<u64>,
+    /// The register to load, and its new full 64-bit value.
+    pub register: Option<(u8, u64)>,
+    /// The new status flags (the [`STATUS_FLAGS`] bits of RFLAGS).
+    pub flags: u64,
+}
+
+/// The effect of `op` between the device register (which read `mem`)
+/// and `other`, whose register holds `reg_full` (if it is one).
+pub fn alu_effect(
+    op: AluOp,
+    size: u8,
+    other: Operand,
+    to_memory: bool,
+    mem: u64,
+    reg_full: u64,
+) -> AluEffect {
+    let (value, reg) = match other {
+        Operand::Reg(r) => (reg_value(reg_full, r, size), Some(r)),
+        Operand::Imm(v) => (v, None),
+    };
+    let (a, b) = if to_memory {
+        (mem, value)
+    } else {
+        (value, mem)
+    };
+    let (result, flags) = alu(op, size, a, b);
+    let (memory, register) = match (op.writes(), to_memory, reg) {
+        (false, _, _) => (None, None),
+        (true, true, _) => (Some(result), None),
+        (true, false, Some(r)) => (
+            None,
+            Some((r.index, load(reg_full, r, result, size, size, false))),
+        ),
+        (true, false, None) => (None, None),
+    };
+    AluEffect {
+        memory,
+        register,
+        flags,
+    }
+}
+
+/// An immediate of `size` bytes, sign-extended to 64 bits.
+fn sign_extend(value: u64, size: u8) -> u64 {
+    let shift = 64 - 8 * u32::from(size);
+    (((value << shift) as i64) >> shift) as u64
 }
 
 fn size_mask(size: u8) -> u64 {
@@ -543,7 +736,7 @@ mod tests {
         assert!(decode(&[0xc6, 0x00], Mode::Bits64).is_err(), "no imm");
         assert!(decode(&[0x0f], Mode::Bits64).is_err());
         assert!(decode(&[0xa1, 0, 0], Mode::Bits64).is_err());
-        assert!(decode(&[0x01, 0x00], Mode::Bits64).is_err(), "add");
+        assert!(decode(&[0xd1, 0x20], Mode::Bits64).is_err(), "shl");
         assert!(decode(&[0x66; 20], Mode::Bits64).is_err(), "too long");
         // Cut off before or inside the memory operand.
         for cut in [
@@ -554,6 +747,157 @@ mod tests {
         ] {
             assert!(decode(cut, Mode::Bits64).is_err(), "{cut:x?}");
         }
+    }
+
+    fn alu_access(op: AluOp, size: u8, other: Operand, to_memory: bool) -> Access {
+        Access::Alu {
+            op,
+            size,
+            other,
+            to_memory,
+        }
+    }
+
+    #[test]
+    fn alu_decoding() {
+        use AluOp::*;
+        // FreeBSD's lapic_init: and edx, [rcx+0xf0].
+        let i = ok(&[0x23, 0x91, 0xf0, 0, 0, 0], Mode::Bits64);
+        assert_eq!(i.len, 6);
+        assert_eq!(i.access, alu_access(And, 4, Operand::Reg(reg(2)), false));
+        // or [rax], ecx; add [rax], r9b; sub r10, [rax]; xor [rax], dh;
+        // cmp ax, [rax].
+        let i = ok(&[0x09, 0x08], Mode::Bits64);
+        assert_eq!(i.access, alu_access(Or, 4, Operand::Reg(reg(1)), true));
+        let i = ok(&[0x44, 0x00, 0x08], Mode::Bits64);
+        assert_eq!(i.access, alu_access(Add, 1, Operand::Reg(reg(9)), true));
+        let i = ok(&[0x4c, 0x2b, 0x10], Mode::Bits64);
+        assert_eq!(i.access, alu_access(Sub, 8, Operand::Reg(reg(10)), false));
+        let dh = Reg {
+            index: 2,
+            high_byte: true,
+        };
+        let i = ok(&[0x30, 0x30], Mode::Bits64);
+        assert_eq!(i.access, alu_access(Xor, 1, Operand::Reg(dh), true));
+        let i = ok(&[0x66, 0x3b, 0x00], Mode::Bits64);
+        assert_eq!(i.access, alu_access(Cmp, 2, Operand::Reg(RAX), false));
+        // lock or dword [rax+0x10], 0x80000000; and qword [rax], -16
+        // (83 /4 ib); cmp byte [rax], 0xff; or word [rax], 0x1234.
+        let i = ok(&[0xf0, 0x81, 0x48, 0x10, 0, 0, 0, 0x80], Mode::Bits64);
+        assert_eq!(i.len, 8);
+        assert_eq!(
+            i.access,
+            alu_access(Or, 4, Operand::Imm(0xffff_ffff_8000_0000), true)
+        );
+        let i = ok(&[0x48, 0x83, 0x20, 0xf0], Mode::Bits64);
+        assert_eq!(
+            i.access,
+            alu_access(And, 8, Operand::Imm(u64::MAX - 15), true)
+        );
+        let i = ok(&[0x80, 0x38, 0xff], Mode::Bits64);
+        assert_eq!(i.access, alu_access(Cmp, 1, Operand::Imm(u64::MAX), true));
+        let i = ok(&[0x82, 0x38, 0xff], Mode::Bits32);
+        assert_eq!(i.access, alu_access(Cmp, 1, Operand::Imm(u64::MAX), true));
+        assert!(decode(&[0x82, 0x38, 0xff], Mode::Bits64).is_err());
+        let i = ok(&[0x66, 0x81, 0x08, 0x34, 0x12], Mode::Bits64);
+        assert_eq!(
+            (i.len, i.access),
+            (5, alu_access(Or, 2, Operand::Imm(0x1234), true))
+        );
+        // test [rax], ecx; test [rax], bl; test dword [rax+0x300], 0x1000;
+        // test byte [rax], 1.
+        let i = ok(&[0x85, 0x08], Mode::Bits64);
+        assert_eq!(i.access, alu_access(Test, 4, Operand::Reg(reg(1)), true));
+        let i = ok(&[0x84, 0x18], Mode::Bits64);
+        assert_eq!(i.access, alu_access(Test, 1, Operand::Reg(reg(3)), true));
+        let i = ok(&[0xf7, 0x80, 0, 3, 0, 0, 0, 0x10, 0, 0], Mode::Bits64);
+        assert_eq!(
+            (i.len, i.access),
+            (10, alu_access(Test, 4, Operand::Imm(0x1000), true))
+        );
+        let i = ok(&[0xf6, 0x00, 0x01], Mode::Bits32);
+        assert_eq!(i.access, alu_access(Test, 1, Operand::Imm(1), true));
+        let i = ok(&[0xf6, 0x08, 0x01], Mode::Bits32);
+        assert_eq!(i.access, alu_access(Test, 1, Operand::Imm(1), true), "/1");
+        // adc, sbb, not, neg; operands or immediates cut off.
+        for bad in [
+            &[0x11, 0x00][..],
+            &[0x1b, 0x00],
+            &[0x83, 0x10, 0x01],
+            &[0xf7, 0x10],
+            &[0x81, 0x00, 0, 0],
+            &[0x83],
+            &[0x83, 0xc0, 1],
+            &[0x09],
+            &[0x09, 0xc0],
+            &[0x85],
+            &[0x85, 0xc0],
+            &[0xf7, 0xc0, 0, 0, 0, 0],
+            &[0xf7, 0x00, 1],
+            &[0xf7],
+        ] {
+            assert!(decode(bad, Mode::Bits64).is_err(), "{bad:x?}");
+        }
+        assert!(AluOp::Add.writes() && !AluOp::Cmp.writes() && !AluOp::Test.writes());
+    }
+
+    #[test]
+    fn alu_flags() {
+        use AluOp::*;
+        const CF: u64 = 1;
+        const PF: u64 = 1 << 2;
+        const AF: u64 = 1 << 4;
+        const ZF: u64 = 1 << 6;
+        const SF: u64 = 1 << 7;
+        const OF: u64 = 1 << 11;
+        // 0xff + 1 in a byte: zero, carry, half carry, even parity.
+        assert_eq!(alu(Add, 1, 0xff, 1), (0, CF | PF | AF | ZF));
+        // 0x7fff + 1 in a word: signed overflow.
+        assert_eq!(alu(Add, 2, 0x7fff, 1), (0x8000, PF | AF | SF | OF));
+        // 0 - 1: borrow, all ones.
+        assert_eq!(alu(Sub, 4, 0, 1), (0xffff_ffff, CF | PF | AF | SF));
+        // i64::MIN - 1 overflows; cmp computes the same flags.
+        let (_, f) = alu(Cmp, 8, 1 << 63, 1);
+        assert_eq!(f, OF | PF | AF);
+        assert_eq!(alu(Cmp, 4, 5, 5), (0, PF | ZF));
+        // Logic: no CF, OF or AF.
+        assert_eq!(
+            alu(And, 4, 0xffff_fc01, 0xffff_fc00),
+            (0xffff_fc00, PF | SF)
+        );
+        assert_eq!(alu(Or, 1, 0x01, 0x02), (0x03, PF));
+        assert_eq!(alu(Xor, 2, 0x1234, 0x1234), (0, PF | ZF));
+        assert_eq!(alu(Test, 4, 0x1000, 0x0fff), (0, PF | ZF));
+        assert_eq!(alu(Or, 1, 0, 1), (1, 0));
+        assert_eq!(STATUS_FLAGS, CF | PF | AF | ZF | SF | OF);
+    }
+
+    #[test]
+    fn alu_effects() {
+        use AluOp::*;
+        let full = 0x1122_3344_5566_7788;
+        // and edx, [mem]: the register gets the result, zero-extended.
+        let e = alu_effect(And, 4, Operand::Reg(reg(2)), false, 0x0000_ff00, full);
+        assert_eq!(e.memory, None);
+        assert_eq!(e.register, Some((2, 0x7700)));
+        assert_eq!(e.flags, 1 << 2);
+        // or [mem], 0x100: the device register gets it.
+        let e = alu_effect(Or, 4, Operand::Imm(0x100), true, 0x1ff, 0);
+        assert_eq!((e.memory, e.register), (Some(0x1ff), None));
+        // sub [mem], cl.
+        let e = alu_effect(Sub, 1, Operand::Reg(reg(1)), true, 0x90, full);
+        assert_eq!(e.memory, Some(0x08));
+        // cmp and test write nothing.
+        let e = alu_effect(Cmp, 4, Operand::Reg(RAX), false, 1, 1);
+        assert_eq!(
+            (e.memory, e.register, e.flags),
+            (None, None, (1 << 2) | (1 << 6))
+        );
+        let e = alu_effect(Test, 4, Operand::Imm(0x1000), true, 0x1000, 0);
+        assert_eq!((e.memory, e.register, e.flags), (None, None, 1 << 2));
+        // Never decoded: an immediate as the destination.
+        let e = alu_effect(Add, 4, Operand::Imm(1), false, 1, 0);
+        assert_eq!((e.memory, e.register), (None, None));
     }
 
     #[test]
