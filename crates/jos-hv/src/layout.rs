@@ -14,6 +14,10 @@ pub const GIB: u64 = 1 << 30;
 /// video and option ROMs. Never allocated from, even if reported free.
 pub const LOW_MEMORY_LIMIT: u64 = 1 << 20;
 
+/// The architectural limit of physical addresses (52 bits). Memory the
+/// firmware reports above it cannot be mapped and is ignored.
+pub const PHYS_LIMIT: u64 = 1 << 52;
+
 /// Guest physical memory: where the first guest lives and how much it gets.
 pub const GUEST_MEM_BYTES: u64 = 16 << 20;
 /// A guest starts like a BIOS boot: its image at 0x7C00, CS:IP = 0000:7C00,
@@ -53,10 +57,14 @@ impl FrameMap {
     }
 
     /// Offer a region of free memory. Anything below
-    /// [`LOW_MEMORY_LIMIT`] is cut off; what is left is kept page-aligned.
+    /// [`LOW_MEMORY_LIMIT`] and above [`PHYS_LIMIT`] is cut off; what is
+    /// left is kept page-aligned.
     pub fn add(&mut self, region: Region) {
-        let start = region.start.max(LOW_MEMORY_LIMIT).next_multiple_of(PAGE);
-        let end = region.end() & !(PAGE - 1);
+        let start = region
+            .start
+            .clamp(LOW_MEMORY_LIMIT, PHYS_LIMIT)
+            .next_multiple_of(PAGE);
+        let end = region.end().min(PHYS_LIMIT) & !(PAGE - 1);
         if end > start {
             self.regions.push(Region {
                 start,
@@ -69,7 +77,10 @@ impl FrameMap {
 
     /// Bytes still free.
     pub fn free(&self) -> u64 {
-        self.regions.iter().map(|r| r.len).sum()
+        // Overlapping firmware regions may add up past 2^64.
+        self.regions
+            .iter()
+            .fold(0, |sum, r| sum.saturating_add(r.len))
     }
 
     /// Bytes handed out so far.
@@ -111,13 +122,13 @@ impl FrameMap {
 /// How many bytes of physical address space the host identity map must
 /// cover: all of memory, the frame buffer and the local APIC, rounded up
 /// to a whole gigabyte, and never less than 4 GiB (where the firmware
-/// keeps its own MMIO).
+/// keeps its own MMIO) nor more than [`PHYS_LIMIT`].
 pub fn identity_map_top(memory_top: u64, framebuffer_end: u64) -> u64 {
     const LAPIC_END: u64 = 0xfee0_1000;
     memory_top
         .max(framebuffer_end)
         .max(LAPIC_END)
-        .max(4 * GIB)
+        .clamp(4 * GIB, PHYS_LIMIT)
         .next_multiple_of(GIB)
 }
 
@@ -241,6 +252,34 @@ mod tests {
         assert_eq!(m.alloc(0x1000, PAGE), None);
         assert_eq!(m.alloc(0, PAGE), None);
         assert_eq!(m.alloc(u64::MAX, PAGE), None);
+    }
+
+    /// Found by fuzzing (`memmap`): a region at the top of the address
+    /// space overflowed when it was page-aligned.
+    #[test]
+    fn regions_beyond_physical_addresses() {
+        let mut m = FrameMap::new();
+        m.add(Region {
+            start: u64::MAX,
+            len: 7,
+        });
+        m.add(Region {
+            start: PHYS_LIMIT - PAGE,
+            len: u64::MAX,
+        });
+        assert_eq!(m.free(), PAGE);
+        assert_eq!(m.top(), PHYS_LIMIT);
+        assert_eq!(m.alloc(1, 1 << 63), None);
+        assert_eq!(m.alloc(1, PAGE), Some(PHYS_LIMIT - PAGE));
+        assert_eq!(identity_map_top(u64::MAX, 0), PHYS_LIMIT);
+        assert_eq!(identity_map_top(0, u64::MAX), PHYS_LIMIT);
+        for _ in 0..=4096 {
+            m.add(Region {
+                start: 0,
+                len: u64::MAX,
+            });
+        }
+        assert_eq!(m.free(), u64::MAX);
     }
 
     #[test]
