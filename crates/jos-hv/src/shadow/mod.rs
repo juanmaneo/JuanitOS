@@ -251,6 +251,10 @@ impl Shadow {
         {
             return Err("guest memory is not in whole 2 MiB pages");
         }
+        if ram_size > crate::ioapic::BASE {
+            // The APICs must stay device memory, never mapped.
+            return Err("guest memory reaches the APICs at 0xfec00000");
+        }
         let mut page = || t.alloc().ok_or("no pages for the shadow roots");
         let pdpt = page()?;
         let pds = [page()?, page()?, page()?, page()?];
@@ -994,6 +998,8 @@ mod tests {
         assert!(Shadow::new(&mut Pool::new(64), HOST, 0, LONG).is_err());
         assert!(Shadow::new(&mut Pool::new(64), HOST, RAM + 0x1000, LONG).is_err());
         assert!(Shadow::new(&mut Pool::new(64), HOST + 0x1000, RAM, LONG).is_err());
+        assert!(Shadow::new(&mut Pool::new(64), HOST, 0xfee0_0000, LONG).is_err());
+        assert!(Shadow::new(&mut Pool::new(64), HOST, 0xfec0_0000, LONG).is_ok());
         for limit in 0..ROOTS {
             assert!(Shadow::new(&mut Pool::new(limit), HOST, RAM, LONG).is_err());
         }
