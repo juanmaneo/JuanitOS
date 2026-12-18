@@ -38,6 +38,7 @@
 //!   DSDT the guest finds);
 //! - [`virtio`]: virtio devices on the MMIO transport (disk, console,
 //!   network card), and [`switch`], the Ethernet switch between VMs;
+//! - [`shadow`]: shadow page tables, for CPUs without EPT or NPT;
 //! - [`guest_io`]: the guest's serial output, line by line;
 //! - [`stats`]: counting VM exits for the summary at the end.
 //!
@@ -76,6 +77,7 @@ pub mod platform;
 pub mod pm;
 pub mod rtc;
 pub mod seg;
+pub mod shadow;
 pub mod stats;
 pub mod switch;
 pub mod uart;

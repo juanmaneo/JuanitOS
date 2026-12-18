@@ -147,8 +147,17 @@ pub fn vmx_exit_name(reason: u16) -> &'static str {
 /// The name of an AMD exit code (APM vol. 2, appendix C).
 pub fn svm_exit_name(code: u64) -> &'static str {
     match code {
-        0x00..=0x1f => "CR read",
-        0x20..=0x3f => "CR write",
+        0x00 => "CR0 read",
+        0x03 => "CR3 read",
+        0x04 => "CR4 read",
+        0x01..=0x0f => "CR read",
+        0x10 => "CR0 write",
+        0x13 => "CR3 write",
+        0x14 => "CR4 write",
+        0x11..=0x1f => "CR write",
+        0x20..=0x2f => "DR read",
+        0x30..=0x3f => "DR write",
+        0x4e => "page fault",
         0x40..=0x5f => "exception",
         0x60 => "physical interrupt",
         0x61 => "NMI",
@@ -252,8 +261,18 @@ mod tests {
         assert_eq!(svm_exit_name(0x78), "HLT");
         assert_eq!(svm_exit_name(0x7b), "I/O instruction");
         assert_eq!(svm_exit_name(0x400), "nested page fault");
-        assert_eq!(svm_exit_name(0x21), "CR write");
-        assert_eq!(svm_exit_name(0x4e), "exception");
+        assert_eq!(svm_exit_name(0x00), "CR0 read");
+        assert_eq!(svm_exit_name(0x03), "CR3 read");
+        assert_eq!(svm_exit_name(0x04), "CR4 read");
+        assert_eq!(svm_exit_name(0x08), "CR read");
+        assert_eq!(svm_exit_name(0x10), "CR0 write");
+        assert_eq!(svm_exit_name(0x13), "CR3 write");
+        assert_eq!(svm_exit_name(0x14), "CR4 write");
+        assert_eq!(svm_exit_name(0x18), "CR write");
+        assert_eq!(svm_exit_name(0x21), "DR read");
+        assert_eq!(svm_exit_name(0x37), "DR write");
+        assert_eq!(svm_exit_name(0x4e), "page fault");
+        assert_eq!(svm_exit_name(0x4d), "exception");
         assert_eq!(svm_exit_name(u64::MAX), "VMRUN failed: invalid VMCB");
         assert_eq!(svm_exit_name(0x1234), "other");
     }
