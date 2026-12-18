@@ -29,8 +29,9 @@
 //!   bus by [`platform`];
 //! - the guest's modern interrupt and power plumbing: [`lapic`] (local
 //!   APIC and its timer), [`ioapic`] (I/O APIC), wired with the 8259s by
-//!   [`interrupts`] (devices raise numbered lines there) and [`pm`] (ACPI
-//!   PM registers and timer);
+//!   [`interrupts`] (devices raise numbered lines there), [`pm`] (ACPI
+//!   PM registers and timer) and [`guest_acpi`] (the RSDP, MADT, FADT and
+//!   DSDT the guest finds);
 //! - [`guest_io`]: the guest's serial output, line by line;
 //! - [`stats`]: counting VM exits for the summary at the end.
 //!
@@ -53,7 +54,7 @@ pub mod acpi;
 pub mod cpuid;
 pub mod ctrl;
 pub mod decode;
-
+pub mod guest_acpi;
 pub mod guest_io;
 pub mod interrupts;
 pub mod ioapic;

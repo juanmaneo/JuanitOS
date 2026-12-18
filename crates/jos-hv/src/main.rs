@@ -54,6 +54,7 @@ mod vms;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use jos_hv::guest_acpi;
 use jos_hv::layout::{
     self, GUEST_ENTRY_IP, GUEST_IMAGE_MAX, GUEST_LOAD_ADDR, GUEST_MEM_BYTES, GUEST_STACK_SP,
 };
@@ -478,7 +479,12 @@ fn run() -> bool {
                 break;
             }
         };
-        let loaded = match load_guest(&mut pm, &guest, tsc_hz) {
+        let loaded = match load_guest(&mut pm, &guest, tsc_hz).and_then(|loaded| {
+            // One virtual CPU per VM.
+            let acpi = guest_acpi::tables(1);
+            loaded.memory.load(guest_acpi::RSDP_ADDR, &acpi)?;
+            Ok(loaded)
+        }) {
             Ok(loaded) => loaded,
             Err(e) => {
                 println!("VM {i}: {e}");

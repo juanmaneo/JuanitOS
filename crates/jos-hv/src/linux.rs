@@ -7,7 +7,8 @@
 //! The real-mode setup code of the image is skipped: its job (asking the
 //! BIOS for a memory map and a video mode) is done here. The kernel gets
 //! a "zero page" of boot parameters with its own setup header, the
-//! memory map in E820 form, and where its command line and RAM disk are.
+//! memory map in E820 form, where its command line and RAM disk are, and
+//! where the ACPI tables of every guest ([`crate::guest_acpi`]) start.
 //!
 //! Guest physical layout:
 //!
@@ -16,12 +17,14 @@
 //! | 0x6000             | a GDT with the flat segments 0x10 and 0x18   |
 //! | 0x7000             | the zero page (`struct boot_params`)         |
 //! | 0x8000             | the command line                             |
+//! | 0xF0000            | the ACPI tables (loaded for every guest)     |
 //! | 0x100000           | the protected-mode kernel, entered there     |
 //! | top of RAM, down   | the RAM disk                                 |
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::guest_acpi;
 use crate::layout::PAGE;
 use crate::seg::{self, StartState};
 
@@ -32,6 +35,7 @@ pub const KERNEL_ADDR: u64 = 0x10_0000;
 
 /// Offsets in the image and the zero page (they coincide for the setup
 /// header, which starts at 0x1F1 in both).
+const ACPI_RSDP_ADDR: usize = 0x070;
 const SETUP_SECTS: usize = 0x1f1;
 const BOOT_FLAG: usize = 0x1fe;
 const HEADER_MAGIC: usize = 0x202;
@@ -249,6 +253,11 @@ pub fn plan(
     put(&mut zp, TYPE_OF_LOADER, &[LOADER_UNDEFINED]);
     put(&mut zp, CODE32_START, &(KERNEL_ADDR as u32).to_le_bytes());
     put(&mut zp, CMD_LINE_PTR, &(CMDLINE_ADDR as u32).to_le_bytes());
+    put(
+        &mut zp,
+        ACPI_RSDP_ADDR,
+        &guest_acpi::RSDP_ADDR.to_le_bytes(),
+    );
     if let (Some(addr), Some(len)) = (initrd_addr, initrd_len) {
         put(&mut zp, RAMDISK_IMAGE, &(addr as u32).to_le_bytes());
         put(&mut zp, RAMDISK_SIZE, &(len as u32).to_le_bytes());
@@ -359,6 +368,7 @@ mod tests {
         assert_eq!(u32_at(zp, RAMDISK_IMAGE), Some((ram - 0x2000) as u32));
         assert_eq!(u32_at(zp, RAMDISK_SIZE), Some(5000));
         assert_eq!(u8_at(zp, E820_ENTRIES), Some(4));
+        assert_eq!(u64_at(zp, ACPI_RSDP_ADDR), Some(0xf_0000));
         assert_eq!(u64_at(zp, E820_TABLE + 60), Some(0x10_0000));
         assert_eq!(u64_at(zp, E820_TABLE + 68), Some(ram - 0x10_0000));
         assert_eq!(u32_at(zp, E820_TABLE + 76), Some(E820_RAM));
