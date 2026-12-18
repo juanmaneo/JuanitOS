@@ -85,10 +85,11 @@ const LINUX_CMDLINE: &CStr16 = uefi::cstr16!("\\EFI\\JUANITOS\\GUEST\\CMDLINE");
 /// A Linux guest's memory.
 const LINUX_MEM_BYTES: u64 = 256 << 20;
 /// What a Linux guest is told about its machine: a serial console, no
-/// local or I/O APIC, no ACPI or PCI (the platform has neither), and a
-/// TSC it can trust at the frequency the host measured (appended).
+/// PCI (the platform has none; its APICs and power management it finds
+/// in the ACPI tables), and a TSC it can trust at the frequency the host
+/// measured (appended).
 const LINUX_BASE_CMDLINE: &str = "console=ttyS0 earlyprintk=serial,ttyS0,115200 \
-    nolapic noapic acpi=off pci=off nokaslr tsc=reliable io_delay=none panic=-1";
+    pci=off nokaslr tsc=reliable io_delay=none panic=-1";
 
 /// QEMU's `isa-debug-exit` port: a write makes QEMU exit with
 /// `(value << 1) | 1`. Real hardware ignores the port.
