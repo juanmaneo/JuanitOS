@@ -3,8 +3,9 @@
 //!
 //! A UEFI application that does not return: it takes the screen, the
 //! memory and the processors from the firmware, turns on the
-//! virtualisation extensions (Intel VT-x with EPT, or AMD-V with nested
-//! paging), and runs one VM per processor from the reset state,
+//! virtualisation extensions (Intel VT-x or AMD-V, with EPT or nested
+//! paging where the CPU has them, shadow page tables where not), and
+//! runs one VM per processor from the reset state,
 //! servicing their exits itself. It is the seed of a type-1 hypervisor
 //! in Rust that will one day run FreeBSD and the qubes the way bhyve
 //! does today.

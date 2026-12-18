@@ -247,31 +247,65 @@ impl Mmu {
         }
     }
 
+    /// `mov crN` (CR0, CR3 or CR4) with `value`: `false` for a #GP.
+    pub fn write_cr(&mut self, cr: u8, value: u64) -> Result<bool, String> {
+        let t = &mut self.pool;
+        let flush = match cr {
+            0 => self.shadow.write_cr0(t, value),
+            3 => Some(self.shadow.write_cr3(t, value)),
+            4 => self.shadow.write_cr4(t, value, self.cr4_supported),
+            _ => return Err(alloc::format!("mov to cr{cr} with shadow paging")),
+        };
+        Ok(match flush {
+            Some(flush) => {
+                self.owe(flush);
+                true
+            }
+            None => false,
+        })
+    }
+
+    /// `invlpg` of linear address `va`.
+    pub fn invlpg(&mut self, va: u64) {
+        let flush = self.shadow.invlpg(&mut self.pool, va);
+        self.owe(flush);
+    }
+
+    /// The instruction at the guest's instruction pointer.
+    pub fn fetch(&self, code: (u64, Mode)) -> Result<insn::Insn, String> {
+        let (linear, mode) = code;
+        let mut bytes = [0u8; 15];
+        let fetched = walk::read_virtual(&self.memory, &self.guest(), linear, &mut bytes);
+        insn::decode(bytes.get(..fetched).unwrap_or(&[]), mode)
+            .map_err(|e| alloc::format!("intercepted instruction at {linear:#x}: {e}"))
+    }
+
     /// Emulate the control-register access or `invlpg` at the guest's
     /// instruction pointer.
     pub fn emulate(&mut self, cpu: &mut CpuView) -> Result<Emulated, String> {
+        let insn = self.fetch(cpu.code)?;
+        self.execute(&insn, cpu)
+    }
+
+    /// Emulate `insn`, a control-register access or `invlpg` the guest
+    /// is at.
+    pub fn execute(&mut self, insn: &insn::Insn, cpu: &mut CpuView) -> Result<Emulated, String> {
         let (linear, mode) = cpu.code;
-        let mut bytes = [0u8; 15];
-        let fetched = walk::read_virtual(&self.memory, &self.guest(), linear, &mut bytes);
-        let insn = insn::decode(bytes.get(..fetched).unwrap_or(&[]), mode)
-            .map_err(|e| alloc::format!("intercepted instruction at {linear:#x}: {e}"))?;
         let mask = if insn.size == 8 {
             u64::MAX
         } else {
             0xffff_ffff
         };
+        if let Op::MovToCr { cr, gpr } = insn.op {
+            return Ok(if self.write_cr(cr, cpu.get(gpr) & mask)? {
+                Emulated::Next(u64::from(insn.len))
+            } else {
+                Emulated::GeneralProtection
+            });
+        }
         let guest = self.guest();
         let t = &mut self.pool;
         let done = match insn.op {
-            Op::MovToCr { cr, gpr } => {
-                let value = cpu.get(gpr) & mask;
-                match cr {
-                    0 => self.shadow.write_cr0(t, value),
-                    3 => Some(self.shadow.write_cr3(t, value)),
-                    4 => self.shadow.write_cr4(t, value, self.cr4_supported),
-                    _ => return Err(alloc::format!("mov to cr{cr} at {linear:#x}")),
-                }
-            }
             Op::MovFromCr { cr, gpr } => {
                 let value = match cr {
                     0 => guest.cr0,

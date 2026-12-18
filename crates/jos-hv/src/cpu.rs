@@ -86,6 +86,21 @@ pub fn read_cr0() -> u64 {
     v
 }
 
+/// CR2, the last page-fault address. VMX does not switch it: while a
+/// guest runs it is the guest's.
+pub fn read_cr2() -> u64 {
+    let v: u64;
+    // SAFETY: as above.
+    unsafe { asm!("mov {}, cr2", out(reg) v, options(nomem, nostack, preserves_flags)) };
+    v
+}
+
+pub fn write_cr2(v: u64) {
+    // SAFETY: CR2 controls nothing; it is only what a page-fault handler
+    // reads, and this kernel takes no page faults.
+    unsafe { asm!("mov cr2, {}", in(reg) v, options(nomem, nostack, preserves_flags)) };
+}
+
 pub fn read_cr3() -> u64 {
     let v: u64;
     // SAFETY: as above.

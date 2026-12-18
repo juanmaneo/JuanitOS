@@ -20,8 +20,14 @@
 //! paging gets its PDPTEs loaded from guest memory, EFER and PAT are
 //! switched by the VMCS, and XSETBV (which always exits) is checked and
 //! executed for the guest.
+//!
+//! A CPU without EPT or unrestricted guest (the Core 2 of the first
+//! MacBook Airs), or any CPU when `\EFI\JUANITOS\PAGING` says `shadow`,
+//! runs its guests on shadow page tables, real mode in virtual-8086 mode
+//! ([`shadow`]).
 
 mod entry;
+mod shadow;
 mod vmcs;
 
 use alloc::string::String;
@@ -35,6 +41,7 @@ use jos_hv::msr;
 use jos_hv::seg::{Segment, StartState};
 use jos_hv::walk::Paging;
 
+use self::shadow::{Caps, VmxShadow};
 use self::vmcs::*;
 use crate::arch::gdt;
 use crate::cpu;
@@ -92,37 +99,17 @@ pub fn probe() -> Result<Vec<String>, String> {
             "VMX enabled by this kernel (IA32_FEATURE_CONTROL was unlocked)",
         ));
     }
-    // SAFETY: capability MSRs of a VMX-capable CPU.
-    let (basic, proc_caps, proc2_caps, ept_caps) = unsafe {
-        (
-            cpu::rdmsr(IA32_VMX_BASIC),
-            cpu::rdmsr(IA32_VMX_PROCBASED_CTLS),
-            cpu::rdmsr(IA32_VMX_PROCBASED_CTLS2),
-            cpu::rdmsr(IA32_VMX_EPT_VPID_CAP),
-        )
-    };
-    if !ctrl::allows(proc_caps, PROC_ACTIVATE_SECONDARY) {
-        return Err(String::from("no secondary processor-based controls"));
-    }
-    if !ctrl::allows(proc2_caps, PROC2_ENABLE_EPT) {
-        return Err(String::from("no EPT (second-level address translation)"));
-    }
-    if !ctrl::allows(proc2_caps, PROC2_UNRESTRICTED_GUEST) {
-        return Err(String::from(
-            "no unrestricted guest (real-mode guests need it)",
-        ));
-    }
-    if ept_caps & EPT_CAP_WALK_4 == 0 || ept_caps & EPT_CAP_WB == 0 {
-        return Err(String::from("EPT without 4-level write-back tables"));
-    }
+    // SAFETY: a capability MSR of a VMX-capable CPU.
+    let basic = unsafe { cpu::rdmsr(IA32_VMX_BASIC) };
     found.push(alloc::format!(
-        "VMCS revision {:#x}, {}, EPT with unrestricted guest",
+        "VMCS revision {:#x}, {}, {}",
         ctrl::vmcs_revision(basic),
         if ctrl::has_true_controls(basic) {
             "TRUE capability MSRs"
         } else {
             "default capability MSRs"
-        }
+        },
+        Caps::read().describe()
     ));
     Ok(found)
 }
@@ -144,6 +131,7 @@ pub struct VmxVcpu {
     exit_reason: u32,
     exit_qualification: u64,
     exit_instruction_len: u64,
+    shadow: Option<VmxShadow>,
 }
 
 fn w(field: u64, value: u64) -> Result<(), String> {
@@ -182,16 +170,18 @@ impl VmxVcpu {
         start: &StartState,
     ) -> Result<Self, String> {
         // SAFETY: capability MSRs of a VMX-capable CPU (probe() passed).
-        let (basic, cr0_fixed0, cr0_fixed1, cr4_fixed0, cr4_fixed1, ept_caps) = unsafe {
+        let (basic, cr0_fixed0, cr0_fixed1, cr4_fixed0, cr4_fixed1) = unsafe {
             (
                 cpu::rdmsr(IA32_VMX_BASIC),
                 cpu::rdmsr(IA32_VMX_CR0_FIXED0),
                 cpu::rdmsr(IA32_VMX_CR0_FIXED1),
                 cpu::rdmsr(IA32_VMX_CR4_FIXED0),
                 cpu::rdmsr(IA32_VMX_CR4_FIXED1),
-                cpu::rdmsr(IA32_VMX_EPT_VPID_CAP),
             )
         };
+        let caps = Caps::read();
+        let ept_caps = caps.ept_vpid;
+        let shadow = vm::shadow::wanted(caps.second_level());
         let revision = u64::from(ctrl::vmcs_revision(basic));
         let has_true = ctrl::has_true_controls(basic);
 
@@ -217,17 +207,19 @@ impl VmxVcpu {
         }
 
         // Second-level translation.
-        let leaf = if ept_caps & EPT_CAP_2M != 0 {
-            Leaf::Huge(layout::ept_leaf_2m)
-        } else {
-            Leaf::Small(layout::ept_leaf_4k)
-        };
-        let ept_pml4 = vm::map_guest_memory(pm, gm, layout::ept_table_entry, leaf)?;
-        if ept_caps & EPT_CAP_INVEPT != 0 && ept_caps & EPT_CAP_INVEPT_ALL != 0 {
-            // SAFETY: in VMX operation with all-context INVEPT supported.
-            unsafe { invept_all() }.map_err(|e| alloc::format!("invept: {}", e.describe()))?;
+        if !shadow {
+            let leaf = if ept_caps & EPT_CAP_2M != 0 {
+                Leaf::Huge(layout::ept_leaf_2m)
+            } else {
+                Leaf::Small(layout::ept_leaf_4k)
+            };
+            let ept_pml4 = vm::map_guest_memory(pm, gm, layout::ept_table_entry, leaf)?;
+            if ept_caps & EPT_CAP_INVEPT != 0 && ept_caps & EPT_CAP_INVEPT_ALL != 0 {
+                // SAFETY: in VMX operation with all-context INVEPT supported.
+                unsafe { invept_all() }.map_err(|e| alloc::format!("invept: {}", e.describe()))?;
+            }
+            w(EPT_POINTER, layout::eptp(ept_pml4))?;
         }
-        w(EPT_POINTER, layout::eptp(ept_pml4))?;
 
         // Controls.
         let pin = fit(
@@ -248,23 +240,32 @@ impl VmxVcpu {
         if !ctrl::allows(proc_caps, PROC_INTERRUPT_WINDOW_EXITING) {
             return Err(String::from("no interrupt-window exiting"));
         }
+        // The secondary controls exist only on some CPUs without EPT.
+        let mut proc2_wanted = if shadow {
+            0
+        } else {
+            PROC2_ENABLE_EPT | PROC2_UNRESTRICTED_GUEST
+        };
+        if ctrl::allows(caps.proc2, PROC2_ENABLE_RDTSCP) {
+            proc2_wanted |= PROC2_ENABLE_RDTSCP;
+        }
+        let secondary = caps.secondary && proc2_wanted != 0;
+        let mut proc_wanted =
+            PROC_HLT_EXITING | PROC_UNCONDITIONAL_IO_EXITING | PROC_USE_MSR_BITMAPS;
+        if secondary {
+            proc_wanted |= PROC_ACTIVATE_SECONDARY;
+        }
+        if shadow {
+            proc_wanted |= PROC_INVLPG_EXITING | PROC_CR3_LOAD_EXITING | PROC_CR3_STORE_EXITING;
+        }
         let proc = fit(
-            PROC_HLT_EXITING
-                | PROC_UNCONDITIONAL_IO_EXITING
-                | PROC_USE_MSR_BITMAPS
-                | PROC_ACTIVATE_SECONDARY,
+            proc_wanted,
             IA32_VMX_PROCBASED_CTLS,
             IA32_VMX_TRUE_PROCBASED_CTLS,
             has_true,
             "processor-based",
         )?;
-        // SAFETY: capability MSR of a VMX-capable CPU.
-        let proc2_caps = unsafe { cpu::rdmsr(IA32_VMX_PROCBASED_CTLS2) };
-        let mut proc2_wanted = PROC2_ENABLE_EPT | PROC2_UNRESTRICTED_GUEST;
-        if ctrl::allows(proc2_caps, PROC2_ENABLE_RDTSCP) {
-            proc2_wanted |= PROC2_ENABLE_RDTSCP;
-        }
-        let proc2 = ctrl::adjust(proc2_wanted, proc2_caps).map_err(|refused| {
+        let proc2 = ctrl::adjust(proc2_wanted, caps.proc2).map_err(|refused| {
             alloc::format!("secondary controls: the CPU refuses bits {refused:#x}")
         })?;
         // SAFETY: capability MSRs of a VMX-capable CPU.
@@ -282,20 +283,23 @@ impl VmxVcpu {
             }
         };
         // EFER and PAT are switched by the CPU on every entry and exit
-        // (every EPT-capable CPU can).
-        let exit_ctls = ctrl::adjust(
-            EXIT_HOST_ADDRESS_SPACE_SIZE
-                | EXIT_SAVE_PAT
-                | EXIT_LOAD_HOST_PAT
-                | EXIT_SAVE_EFER
-                | EXIT_LOAD_HOST_EFER,
-            exit_caps,
-        )
-        .map_err(|refused| alloc::format!("exit controls: the CPU refuses bits {refused:#x}"))?;
-        let entry_ctls =
-            ctrl::adjust(ENTRY_LOAD_PAT | ENTRY_LOAD_EFER, entry_caps).map_err(|refused| {
-                alloc::format!("entry controls: the CPU refuses bits {refused:#x}")
+        // (every EPT-capable CPU can; others use MSR lists).
+        let vmcs_switch = !shadow || caps.switch_controls;
+        let (exit_switch, entry_switch) = if vmcs_switch {
+            (
+                EXIT_SAVE_PAT | EXIT_LOAD_HOST_PAT | EXIT_SAVE_EFER | EXIT_LOAD_HOST_EFER,
+                ENTRY_LOAD_PAT | ENTRY_LOAD_EFER,
+            )
+        } else {
+            (0, 0)
+        };
+        let exit_ctls = ctrl::adjust(EXIT_HOST_ADDRESS_SPACE_SIZE | exit_switch, exit_caps)
+            .map_err(|refused| {
+                alloc::format!("exit controls: the CPU refuses bits {refused:#x}")
             })?;
+        let entry_ctls = ctrl::adjust(entry_switch, entry_caps).map_err(|refused| {
+            alloc::format!("entry controls: the CPU refuses bits {refused:#x}")
+        })?;
 
         // MSRs: all exit but the guest's own (syscall, segment bases,
         // PAT, which the VMCS switches).
@@ -311,7 +315,9 @@ impl VmxVcpu {
 
         w(PIN_BASED_CONTROLS, u64::from(pin))?;
         w(PROC_BASED_CONTROLS, u64::from(proc))?;
-        w(PROC_BASED_CONTROLS2, u64::from(proc2))?;
+        if secondary {
+            w(PROC_BASED_CONTROLS2, u64::from(proc2))?;
+        }
         w(EXIT_CONTROLS, u64::from(exit_ctls))?;
         w(ENTRY_CONTROLS, u64::from(entry_ctls))?;
         w(EXCEPTION_BITMAP, 0)?;
@@ -358,8 +364,10 @@ impl VmxVcpu {
             w(HOST_SYSENTER_CS, cpu::rdmsr(IA32_SYSENTER_CS))?;
             w(HOST_SYSENTER_ESP, cpu::rdmsr(IA32_SYSENTER_ESP))?;
             w(HOST_SYSENTER_EIP, cpu::rdmsr(IA32_SYSENTER_EIP))?;
-            w(HOST_EFER, cpu::rdmsr(IA32_EFER))?;
-            w(HOST_PAT, cpu::rdmsr(IA32_PAT))?;
+            if vmcs_switch {
+                w(HOST_EFER, cpu::rdmsr(IA32_EFER))?;
+                w(HOST_PAT, cpu::rdmsr(IA32_PAT))?;
+            }
         }
         w(HOST_TR_BASE, host.gdt.tss_base)?;
         w(HOST_GDTR_BASE, host.gdt.gdt_base)?;
@@ -445,11 +453,13 @@ impl VmxVcpu {
         w(GUEST_INTERRUPTIBILITY, 0)?;
         w(GUEST_ACTIVITY_STATE, 0)?;
         w(GUEST_DEBUGCTL, 0)?;
-        w(GUEST_EFER, 0)?;
-        w(GUEST_PAT, RESET_PAT)?;
+        if vmcs_switch {
+            w(GUEST_EFER, 0)?;
+            w(GUEST_PAT, RESET_PAT)?;
+        }
         w(VMCS_LINK_POINTER, u64::MAX)?;
 
-        Ok(VmxVcpu {
+        let mut vcpu = VmxVcpu {
             regs: GuestRegs {
                 rsi: start.rsi,
                 ..GuestRegs::default()
@@ -466,7 +476,12 @@ impl VmxVcpu {
             exit_reason: 0,
             exit_qualification: 0,
             exit_instruction_len: 0,
-        })
+            shadow: None,
+        };
+        if shadow {
+            vcpu.enable_shadow(pm, gm, start, !vmcs_switch)?;
+        }
+        Ok(vcpu)
     }
 
     /// Guest register `n` of a `mov` to or from a control register
@@ -492,7 +507,7 @@ impl VmxVcpu {
     /// that touched a masked bit, `clts`/`lmsw`, or a CR3/CR8 access
     /// (CPUs without the TRUE controls cannot stop those exiting).
     fn cr_access(&mut self, access: CrAccess) -> Result<ExitKind, String> {
-        let long_mode = r(GUEST_EFER)? & msr::EFER_LMA != 0;
+        let long_mode = self.efer() & msr::EFER_LMA != 0;
         let value = match access.kind {
             CrAccessKind::MovToCr if long_mode => self.read_gpr(access.reg)?,
             // Outside long mode the operand is 32 bits.
@@ -603,7 +618,10 @@ impl VmxVcpu {
 
 impl Vcpu for VmxVcpu {
     fn name(&self) -> &'static str {
-        "VT-x"
+        match self.shadow {
+            Some(_) => "VT-x with shadow paging",
+            None => "VT-x with EPT",
+        }
     }
 
     fn regs(&mut self) -> &mut GuestRegs {
@@ -611,8 +629,11 @@ impl Vcpu for VmxVcpu {
     }
 
     fn run(&mut self) -> Result<Exit, String> {
+        self.restore_cr2();
         // SAFETY: the VMCS built in `new` is current.
-        if unsafe { entry::run(&mut self.regs, self.launched) }.is_err() {
+        let entered = unsafe { entry::run(&mut self.regs, self.launched) };
+        self.save_cr2();
+        if entered.is_err() {
             let err = r(VM_INSTRUCTION_ERROR)?;
             return Err(alloc::format!(
                 "{} failed: {}",
@@ -632,7 +653,7 @@ impl Vcpu for VmxVcpu {
         // An event the exit cut short is delivered at the next entry
         // (the exit itself cleared the entry field).
         let vectoring = r(IDT_VECTORING_INFO)?;
-        if vectoring & INTR_VALID != 0 {
+        if vectoring & INTR_VALID != 0 && self.reinjects() {
             if vectoring & INTR_ERROR_VALID != 0 {
                 w(ENTRY_EXCEPTION_ERROR_CODE, r(IDT_VECTORING_ERROR_CODE)?)?;
             }
@@ -655,6 +676,7 @@ impl Vcpu for VmxVcpu {
             });
         }
         let kind = match basic {
+            0 | 14 | 28 if self.shadow.is_some() => self.shadow_exit(basic)?,
             0 => {
                 let info = r(EXIT_INTERRUPTION_INFO)?;
                 // NMI (type 2) is just taken note of; an exception would be
@@ -740,6 +762,9 @@ impl Vcpu for VmxVcpu {
     }
 
     fn paging(&self) -> Paging {
+        if let Some(s) = &self.shadow {
+            return s.mmu().guest();
+        }
         let field = |f: u64| r(f).unwrap_or(0);
         // The values the CPU translates with (the fixed bits VMX adds
         // do not change how).
@@ -755,7 +780,7 @@ impl Vcpu for VmxVcpu {
         let field = |f: u64| r(f).unwrap_or(0);
         let ar = field(GUEST_CS_AR);
         let rip = field(GUEST_RIP);
-        if field(GUEST_EFER) & msr::EFER_LMA != 0 && ar & AR_L != 0 {
+        if self.efer() & msr::EFER_LMA != 0 && ar & AR_L != 0 {
             return (rip, Mode::Bits64);
         }
         let mode = if field(GUEST_CR0) & msr::CR0_PE != 0 && ar & AR_DB != 0 {
@@ -770,6 +795,15 @@ impl Vcpu for VmxVcpu {
         if which != IA32_EFER {
             // PAT never exits: the bitmap passes it through.
             return Ok(MsrAccess::NotMine);
+        }
+        if self.shadow.is_some() {
+            return Ok(match write {
+                None => MsrAccess::Read(self.efer()),
+                Some(value) => match self.shadow_efer_write(value)? {
+                    Some(true) => MsrAccess::Written,
+                    _ => MsrAccess::Fault,
+                },
+            });
         }
         let current = r(GUEST_EFER)?;
         let Some(value) = write else {
@@ -786,6 +820,9 @@ impl Vcpu for VmxVcpu {
     }
 
     fn inject_exception(&mut self, vector: u8, error: Option<u32>) -> Result<(), String> {
+        if let Some(done) = self.inject_real(vector) {
+            return done;
+        }
         let mut info = u64::from(vector) | INTR_TYPE_HW_EXCEPTION | INTR_VALID;
         // Real mode pushes no error code (and VM entry refuses one).
         if let Some(code) = error.filter(|_| r(GUEST_CR0).is_ok_and(|cr0| cr0 & msr::CR0_PE != 0)) {
@@ -806,6 +843,9 @@ impl Vcpu for VmxVcpu {
     }
 
     fn inject_interrupt(&mut self, vector: u8) -> Result<(), String> {
+        if let Some(done) = self.inject_real(vector) {
+            return done;
+        }
         w(
             ENTRY_INTERRUPTION_INFO,
             u64::from(vector) | INTR_TYPE_EXTERNAL | INTR_VALID,
@@ -845,8 +885,11 @@ impl Vcpu for VmxVcpu {
             field(GUEST_CR0),
             field(GUEST_CR3),
             field(GUEST_CR4),
-            field(GUEST_EFER)
+            self.efer()
         ));
+        if let Some(s) = &self.shadow {
+            lines.push(s.mmu().describe());
+        }
         lines.push(alloc::format!(
             "rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x}",
             self.regs.rax,
