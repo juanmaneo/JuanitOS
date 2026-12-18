@@ -40,7 +40,9 @@
 //!   network card), and [`switch`], the Ethernet switch between VMs;
 //! - [`shadow`]: shadow page tables, for CPUs without EPT or NPT;
 //! - [`guest_io`]: the guest's serial output, line by line;
-//! - [`stats`]: counting VM exits for the summary at the end.
+//! - [`stats`]: counting VM exits for the summary at the end;
+//! - [`sched`]: which VM runs on which processor, and for how long, when
+//!   there are more VMs than processors.
 //!
 //! # Why a hypervisor kernel
 //!
@@ -76,6 +78,7 @@ pub mod pit;
 pub mod platform;
 pub mod pm;
 pub mod rtc;
+pub mod sched;
 pub mod seg;
 pub mod shadow;
 pub mod stats;
