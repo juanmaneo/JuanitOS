@@ -10,7 +10,7 @@ A FreeBSD distribution with bhyve, aiming to be like QubesOS for FreeBSD. Inspir
 - **Network through a firewall**: `sys-net` owns the network card, `sys-firewall` is a small Rust unikernel.
 - **Graphical boot, installer and login**, with the COSMIC desktop.
 - **GPU for CUDA**: a Linux `gpu` qube gets the NVIDIA card.
-- **Written in Rust**, down to a [hypervisor kernel](docs/hypervisor.md) that boots from UEFI and runs Linux VMs, one per CPU (preview).
+- **Written in Rust**, down to a [hypervisor kernel](docs/hypervisor.md) that boots Linux and FreeBSD VMs and schedules them across CPUs (preview).
 
 ## Screenshots
 
@@ -22,8 +22,10 @@ A FreeBSD distribution with bhyve, aiming to be like QubesOS for FreeBSD. Inspir
 | Choose the disk, or install next to other systems | First-boot wizard: choose the app qubes |
 | ![Login](docs/images/greeter-1-login.png) | ![Desktop](docs/images/cosmic-vmsvga.png) |
 | Login screen | COSMIC desktop |
-| ![Hypervisor](docs/images/hypervisor-smp.png) | ![Hypervisor guest](docs/images/hypervisor.png) |
-| `jos-hv`: four Linux VMs, one per CPU | `jos-hv`: the built-in guest, real mode to long mode |
+| ![Hypervisor](docs/images/hypervisor-smp.png) | ![FreeBSD guest](docs/images/hypervisor-freebsd.png) |
+| `jos-hv`: four Linux VMs | `jos-hv`: FreeBSD 15.1 reaching userland |
+| ![Mac boot picker](docs/images/mac-picker.png) | ![Hypervisor guest](docs/images/hypervisor.png) |
+| Intel Mac boot picker: JuanitOS with its icon (mock-up) | `jos-hv`: the built-in paging test guest |
 
 ## Install
 
@@ -70,6 +72,7 @@ jos console dev                                    # or open a shell in it
 - [GPU passthrough](docs/gpu-passthrough.md): NVIDIA and CUDA in a Linux qube
 - [Firewall](docs/unikernel-firewall.md): the Rust unikernel `sys-firewall`
 - [Hypervisor](docs/hypervisor.md): `jos-hv`, the Rust hypervisor kernel (preview)
+- [Intel Macs](docs/mac.md): boot from Apple's picker, without rEFInd
 - [Boot](docs/boot-splash.md): the graphical boot and its fallbacks
 - [Relibc and COSMIC](docs/relibc-cosmic.md): the desktop and the libc
 - [Security](docs/security.md): what we borrow and what we changed
@@ -88,6 +91,7 @@ Not tested yet: Wi-Fi, passthrough on real hardware, `jos setup` and Secure Boot
 cargo xtask ci          # lint, tests, coverage gate, UEFI builds
 cargo xtask test        # tests only
 cargo xtask screenshots # regenerate docs/images
+cargo xtask fuzz        # fuzz the hypervisor's parsers
 ```
 
 Most commands accept `--dry-run`, so the CLI can be tried on Linux and macOS.

@@ -79,8 +79,8 @@ To try the layout without a Mac, run `tools/uefi-test.sh mac`. It boots OVMF wit
 
 The JuanitOS desktop runs on any of them. The qubes are a different story:
 
-- **Core 2 MacBook Airs (2008–2010)** have VT-x but no EPT (nested paging). Without EPT, the bhyve qubes cannot start. The [hypervisor kernel](hypervisor.md) needs shadow paging for them, and that work is in progress.
-- **2011 and later Airs (Sandy Bridge and up)** have EPT, so they run qubes like any other machine.
+- **Core 2 MacBook Airs (2008–2010)** have VT-x but no EPT (nested paging). Without EPT, the bhyve qubes cannot start. The [hypervisor kernel](hypervisor.md) now has shadow paging for them, but its Intel path still needs testing on real hardware.
+- **2011 and later Airs (Sandy Bridge and up)** have EPT. They can use bhyve today; `jos-hv`'s Intel path also still needs testing on real hardware.
 
 Install the last firmware update macOS offered for your model. Some early firmware leaves VT-x switched off.
 
