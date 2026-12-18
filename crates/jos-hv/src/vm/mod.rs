@@ -6,9 +6,11 @@
 //! The exits a guest from the reset state produces are few and the same
 //! on both vendors: `cpuid` (answered from [`jos_hv::cpuid`]), `in`/`out`
 //! (the console ports go to the kernel's console, everything else is an
-//! empty bus), `rdmsr`/`wrmsr` (read as zero, writes dropped), `hlt`
-//! (the guest is done) and the interrupts the host takes between two
-//! runs. Anything else stops the guest with its state printed.
+//! empty bus), `rdmsr`/`wrmsr` (the vendor state first, then
+//! [`jos_hv::msr::VirtualMsrs`]), `hlt` (the guest is done) and the
+//! interrupts the host takes between two runs. Mode switches (CR0,
+//! EFER, XCR0) are the backends' business. Anything else stops the
+//! guest with its state printed.
 
 pub mod guest;
 pub mod svm;
@@ -21,6 +23,7 @@ use jos_hv::cpuid::{guest_view, Regs};
 use jos_hv::decode::IoAccess;
 use jos_hv::guest_io::{self, GuestConsole};
 use jos_hv::layout::{self, PAGE};
+use jos_hv::msr::VirtualMsrs;
 use jos_hv::stats::ExitStats;
 
 use crate::cpu;
@@ -75,6 +78,22 @@ pub struct Exit {
     pub kind: ExitKind,
 }
 
+/// What a backend did with an MSR access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MsrAccess {
+    /// A read of vendor state, with its value.
+    Read(u64),
+    /// A write to vendor state, done.
+    Written,
+    /// Not vendor state: [`VirtualMsrs`] answers.
+    NotMine,
+    /// The access faults (#GP) as it would on hardware.
+    Fault,
+}
+
+/// The general-protection exception.
+pub const GP: u8 = 13;
+
 /// One virtual CPU on either vendor's extensions.
 pub trait Vcpu {
     fn name(&self) -> &'static str;
@@ -83,11 +102,35 @@ pub trait Vcpu {
     fn run(&mut self) -> Result<Exit, String>;
     /// Move the guest past the instruction that caused the last exit.
     fn skip_instruction(&mut self) -> Result<(), String>;
+    /// `rdmsr` (`write` is `None`) or `wrmsr` of an MSR whose state the
+    /// vendor keeps (EFER, PAT).
+    fn msr(&mut self, msr: u32, write: Option<u64>) -> Result<MsrAccess, String>;
+    /// Deliver exception `vector` at the next entry, instead of letting
+    /// the instruction that exited complete.
+    fn inject_exception(&mut self, vector: u8, error: Option<u32>) -> Result<(), String>;
+    /// Has the guest set CR4.OSXSAVE? (CPUID reports it.)
+    fn osxsave(&self) -> bool;
     /// The guest's state, for the log.
     fn describe(&self) -> Vec<String>;
 }
 
+/// Fill `pages` pages at `phys` with ones (an all-intercepting bitmap).
+pub fn fill_ones(phys: u64, pages: u64) {
+    let len = usize::try_from(pages * PAGE).unwrap_or(0);
+    // SAFETY: callers pass pages they just allocated for the bitmap; they
+    // are identity-mapped.
+    unsafe { core::ptr::write_bytes(phys as *mut u8, 0xff, len) };
+}
+
+/// Clear bit `bit` of byte `byte` of the bitmap at `phys`.
+pub fn clear_bit(phys: u64, byte: usize, bit: u8) {
+    let at = (phys as *mut u8).wrapping_add(byte);
+    // SAFETY: callers pass a byte offset inside the bitmap they own.
+    unsafe { at.write_volatile(at.read_volatile() & !(1 << bit)) };
+}
+
 /// The guest's physical memory: one host-contiguous block.
+#[derive(Debug, Clone, Copy)]
 pub struct GuestMemory {
     pub host_base: u64,
     pub size: u64,
@@ -120,6 +163,15 @@ impl GuestMemory {
             )
         };
         Ok(())
+    }
+
+    /// The 8 bytes at `gpa`, if they are inside guest memory.
+    pub fn read_u64(&self, gpa: u64) -> Option<u64> {
+        gpa.checked_add(8).filter(|end| *end <= self.size)?;
+        // SAFETY: inside the block, which is ours and identity-mapped;
+        // the guest may change it concurrently only on another CPU, and
+        // it has one.
+        Some(unsafe { core::ptr::read_unaligned((self.host_base + gpa) as *const u64) })
     }
 }
 
@@ -179,6 +231,7 @@ const MAX_EXITS: u64 = 5_000_000;
 /// Run the guest to its end, printing its console output as it comes.
 pub fn run_guest(vcpu: &mut dyn Vcpu, stats: &mut ExitStats) -> Outcome {
     let mut console = GuestConsole::new();
+    let mut msrs = VirtualMsrs::new();
     let outcome = loop {
         let exit = match vcpu.run() {
             Ok(exit) => exit,
@@ -191,10 +244,11 @@ pub fn run_guest(vcpu: &mut dyn Vcpu, stats: &mut ExitStats) -> Outcome {
         }
         let step = match exit.kind {
             ExitKind::Cpuid => {
+                let osxsave = vcpu.osxsave();
                 let regs = vcpu.regs();
                 let leaf = regs.rax as u32;
                 let sub = regs.rcx as u32;
-                let g: Regs = guest_view(leaf, sub, cpu::cpuid(leaf, sub));
+                let g: Regs = guest_view(leaf, sub, cpu::cpuid(leaf, sub), osxsave);
                 regs.rax = u64::from(g.eax);
                 regs.rbx = u64::from(g.ebx);
                 regs.rcx = u64::from(g.ecx);
@@ -206,14 +260,7 @@ pub fn run_guest(vcpu: &mut dyn Vcpu, stats: &mut ExitStats) -> Outcome {
                 Ok(()) => vcpu.skip_instruction(),
                 Err(e) => Err(e),
             },
-            ExitKind::Msr { write } => {
-                let regs = vcpu.regs();
-                if !write {
-                    regs.rax = 0;
-                    regs.rdx = 0;
-                }
-                vcpu.skip_instruction()
-            }
+            ExitKind::Msr { write } => handle_msr(vcpu, write, &mut msrs),
             ExitKind::Interrupt => {
                 // Let the host take it: the IDT acknowledges and counts it.
                 // SAFETY: the kernel's IDT handles every vector.
@@ -233,7 +280,38 @@ pub fn run_guest(vcpu: &mut dyn Vcpu, stats: &mut ExitStats) -> Outcome {
     if let Some(line) = console.flush() {
         println!("guest> {line}");
     }
+    if !msrs.unknown().is_empty() {
+        let list: Vec<String> = msrs
+            .unknown()
+            .iter()
+            .map(|m| alloc::format!("{m:#x}"))
+            .collect();
+        println!("MSRs the guest found empty: {}", list.join(" "));
+    }
     outcome
+}
+
+/// `rdmsr`/`wrmsr`: the MSR number is in ecx, the value in edx:eax.
+fn handle_msr(vcpu: &mut dyn Vcpu, write: bool, msrs: &mut VirtualMsrs) -> Result<(), String> {
+    let regs = vcpu.regs();
+    let msr = regs.rcx as u32;
+    let value = (regs.rdx << 32) | (regs.rax & 0xffff_ffff);
+    let read = match vcpu.msr(msr, write.then_some(value))? {
+        MsrAccess::Read(v) => Some(v),
+        MsrAccess::Written => None,
+        MsrAccess::Fault => return vcpu.inject_exception(GP, Some(0)),
+        MsrAccess::NotMine if write => {
+            msrs.write(msr, value);
+            None
+        }
+        MsrAccess::NotMine => Some(msrs.read(msr, cpu::rdtsc())),
+    };
+    if let Some(v) = read {
+        let regs = vcpu.regs();
+        regs.rax = v & 0xffff_ffff;
+        regs.rdx = v >> 32;
+    }
+    vcpu.skip_instruction()
 }
 
 fn handle_io(regs: &mut GuestRegs, io: IoAccess, console: &mut GuestConsole) -> Result<(), String> {

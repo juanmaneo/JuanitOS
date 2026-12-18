@@ -25,11 +25,16 @@ pub const HOST_GS_SEL: u64 = 0x0c0a;
 pub const HOST_TR_SEL: u64 = 0x0c0c;
 
 // 64-bit fields.
+pub const MSR_BITMAP: u64 = 0x2004;
 pub const TSC_OFFSET: u64 = 0x2010;
 pub const EPT_POINTER: u64 = 0x201a;
 pub const VMCS_LINK_POINTER: u64 = 0x2800;
 pub const GUEST_DEBUGCTL: u64 = 0x2802;
+pub const GUEST_PAT: u64 = 0x2804;
 pub const GUEST_EFER: u64 = 0x2806;
+/// The four PDPTEs of PAE paging, 0x280a, 0x280c, 0x280e, 0x2810.
+pub const GUEST_PDPTE: [u64; 4] = [0x280a, 0x280c, 0x280e, 0x2810];
+pub const HOST_PAT: u64 = 0x2c00;
 pub const HOST_EFER: u64 = 0x2c02;
 
 // 32-bit control fields.
@@ -45,6 +50,7 @@ pub const EXIT_MSR_LOAD_COUNT: u64 = 0x4010;
 pub const ENTRY_CONTROLS: u64 = 0x4012;
 pub const ENTRY_MSR_LOAD_COUNT: u64 = 0x4014;
 pub const ENTRY_INTERRUPTION_INFO: u64 = 0x4016;
+pub const ENTRY_EXCEPTION_ERROR_CODE: u64 = 0x4018;
 pub const PROC_BASED_CONTROLS2: u64 = 0x401e;
 
 // 32-bit read-only fields.
@@ -139,6 +145,7 @@ pub const IA32_VMX_TRUE_PINBASED_CTLS: u32 = 0x48d;
 pub const IA32_VMX_TRUE_PROCBASED_CTLS: u32 = 0x48e;
 pub const IA32_VMX_TRUE_EXIT_CTLS: u32 = 0x48f;
 pub const IA32_VMX_TRUE_ENTRY_CTLS: u32 = 0x490;
+pub const IA32_PAT: u32 = 0x277;
 pub const IA32_EFER: u32 = 0xc000_0080;
 pub const IA32_FS_BASE: u32 = 0xc000_0100;
 pub const IA32_GS_BASE: u32 = 0xc000_0101;
@@ -151,14 +158,25 @@ pub const PIN_EXTERNAL_INTERRUPT_EXITING: u32 = 1 << 0;
 pub const PIN_NMI_EXITING: u32 = 1 << 3;
 pub const PROC_HLT_EXITING: u32 = 1 << 7;
 pub const PROC_UNCONDITIONAL_IO_EXITING: u32 = 1 << 24;
+pub const PROC_USE_MSR_BITMAPS: u32 = 1 << 28;
 pub const PROC_ACTIVATE_SECONDARY: u32 = 1 << 31;
 pub const PROC2_ENABLE_EPT: u32 = 1 << 1;
 pub const PROC2_ENABLE_RDTSCP: u32 = 1 << 3;
 pub const PROC2_UNRESTRICTED_GUEST: u32 = 1 << 7;
 pub const EXIT_HOST_ADDRESS_SPACE_SIZE: u32 = 1 << 9;
+pub const EXIT_SAVE_PAT: u32 = 1 << 18;
+pub const EXIT_LOAD_HOST_PAT: u32 = 1 << 19;
 pub const EXIT_SAVE_EFER: u32 = 1 << 20;
 pub const EXIT_LOAD_HOST_EFER: u32 = 1 << 21;
+pub const ENTRY_IA32E_MODE: u32 = 1 << 9;
+pub const ENTRY_LOAD_PAT: u32 = 1 << 14;
 pub const ENTRY_LOAD_EFER: u32 = 1 << 15;
+
+/// VM-entry interruption information: hardware exception, error code
+/// valid, valid.
+pub const INTR_TYPE_HW_EXCEPTION: u64 = 3 << 8;
+pub const INTR_ERROR_VALID: u64 = 1 << 11;
+pub const INTR_VALID: u64 = 1 << 31;
 
 /// IA32_FEATURE_CONTROL: lock, VMXON allowed outside SMX.
 pub const FEATURE_CONTROL_LOCK: u64 = 1 << 0;

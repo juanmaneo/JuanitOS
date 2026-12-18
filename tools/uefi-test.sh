@@ -184,7 +184,9 @@ hv)
 	run hv 30 -drive format=raw,file="$out/hv.img" \
 		-device isa-debug-exit,iobase=0xf4,iosize=0x04
 	[ "$qemu_status" -eq 33 ] || { echo "hv: kernel reported failure (qemu exit $qemu_status)"; exit 1; }
-	echo "hv: guest ran and halted" ;;
+	grep -q 'guest> Long mode: 64-bit code, EFER.LMA set' "$log" || \
+		{ echo "hv: the guest did not reach long mode"; exit 1; }
+	echo "hv: guest went from real to long mode and halted" ;;
 hv-shot)
 	[ -w /dev/kvm ] || { echo "hv-shot needs KVM (/dev/kvm)"; exit 1; }
 	[ -f "$uefi/jos-hv.efi" ] || build
@@ -202,7 +204,9 @@ hv-guest)
 	[ "$qemu_status" -eq 33 ] || { echo "hv-guest: kernel reported failure (qemu exit $qemu_status)"; exit 1; }
 	grep -q 'guest> GUEST.BIN from the boot volume says hello' "$log" || \
 		{ echo "hv-guest: GUEST.BIN did not run"; exit 1; }
-	echo "hv-guest: GUEST.BIN ran and halted" ;;
+	[ "$(grep -c 'guest> #GP delivered for a refused wrmsr' "$log")" -eq 2 ] || \
+		{ echo "hv-guest: the refused MSR writes did not fault"; exit 1; }
+	echo "hv-guest: GUEST.BIN ran, took two #GP and halted" ;;
 boot-hv)
 	[ -w /dev/kvm ] || { echo "boot-hv needs KVM (/dev/kvm)"; exit 1; }
 	[ -f "$uefi/jos-boot.efi" ] && [ -f "$uefi/jos-hv.efi" ] || build

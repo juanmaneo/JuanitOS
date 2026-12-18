@@ -8,6 +8,13 @@
 //! created: its GDT/TSS, its IDT, its identity page tables and the exit
 //! stub of [`entry`]. The guest side is the reset state of [`jos_hv::seg`]
 //! with RIP at the loaded image.
+//!
+//! The guest switches modes itself; the VMCS follows it. CR0.PG is
+//! intercepted so that turning paging on with EFER.LME set enters long
+//! mode (EFER.LMA and the "IA-32e mode guest" entry control), PAE
+//! paging gets its PDPTEs loaded from guest memory, EFER and PAT are
+//! switched by the VMCS, and XSETBV (which always exits) is checked and
+//! executed for the guest.
 
 mod entry;
 mod vmcs;
@@ -18,13 +25,19 @@ use alloc::vec::Vec;
 use jos_hv::ctrl;
 use jos_hv::decode::{self, CrAccess, CrAccessKind, IoAccess};
 use jos_hv::layout::{self, GUEST_ENTRY_IP, GUEST_STACK_SP};
+use jos_hv::msr;
 use jos_hv::seg::{Segment, Segments};
 
 use self::vmcs::*;
 use crate::arch::gdt;
 use crate::cpu;
 use crate::mem::PhysMemory;
-use crate::vm::{self, Exit, ExitKind, GuestMemory, GuestRegs, Vcpu};
+use crate::vm::{self, Exit, ExitKind, GuestMemory, GuestRegs, MsrAccess, Vcpu, GP};
+
+/// CR0.NE: VMX needs it set, so the guest only sees it in the shadow.
+const CR0_NE: u64 = 1 << 5;
+/// The power-on PAT: WB, WT, UC-, UC, twice.
+const RESET_PAT: u64 = 0x0007_0406_0007_0406;
 
 /// What the host looks like when the VM is built.
 pub struct HostState {
@@ -96,7 +109,12 @@ pub fn probe() -> Result<Vec<String>, String> {
 
 pub struct VmxVcpu {
     regs: GuestRegs,
+    memory: GuestMemory,
     launched: bool,
+    entry_ctls: u32,
+    /// CR8 (the task priority), which nothing else holds: the guest has
+    /// no local APIC.
+    cr8: u64,
     cr0_fixed0: u64,
     cr0_fixed1: u64,
     cr4_fixed0: u64,
@@ -127,23 +145,23 @@ fn fit(wanted: u32, cap: u32, true_cap: u32, has_true: bool, what: &str) -> Resu
 
 /// General-purpose register `n` in the exit-qualification numbering
 /// (rsp, number 4, is not in the structure).
-fn gpr(regs: &GuestRegs, n: u8) -> Option<u64> {
+fn gpr(regs: &mut GuestRegs, n: u8) -> Option<&mut u64> {
     Some(match n {
-        0 => regs.rax,
-        1 => regs.rcx,
-        2 => regs.rdx,
-        3 => regs.rbx,
-        5 => regs.rbp,
-        6 => regs.rsi,
-        7 => regs.rdi,
-        8 => regs.r8,
-        9 => regs.r9,
-        10 => regs.r10,
-        11 => regs.r11,
-        12 => regs.r12,
-        13 => regs.r13,
-        14 => regs.r14,
-        15 => regs.r15,
+        0 => &mut regs.rax,
+        1 => &mut regs.rcx,
+        2 => &mut regs.rdx,
+        3 => &mut regs.rbx,
+        5 => &mut regs.rbp,
+        6 => &mut regs.rsi,
+        7 => &mut regs.rdi,
+        8 => &mut regs.r8,
+        9 => &mut regs.r9,
+        10 => &mut regs.r10,
+        11 => &mut regs.r11,
+        12 => &mut regs.r12,
+        13 => &mut regs.r13,
+        14 => &mut regs.r14,
+        15 => &mut regs.r15,
         _ => return None,
     })
 }
@@ -211,7 +229,10 @@ impl VmxVcpu {
             "pin-based",
         )?;
         let proc = fit(
-            PROC_HLT_EXITING | PROC_UNCONDITIONAL_IO_EXITING | PROC_ACTIVATE_SECONDARY,
+            PROC_HLT_EXITING
+                | PROC_UNCONDITIONAL_IO_EXITING
+                | PROC_USE_MSR_BITMAPS
+                | PROC_ACTIVATE_SECONDARY,
             IA32_VMX_PROCBASED_CTLS,
             IA32_VMX_TRUE_PROCBASED_CTLS,
             has_true,
@@ -240,19 +261,33 @@ impl VmxVcpu {
                 )
             }
         };
-        let mut exit_wanted = EXIT_HOST_ADDRESS_SPACE_SIZE;
-        let load_efer = ctrl::allows(exit_caps, EXIT_LOAD_HOST_EFER)
-            && ctrl::allows(entry_caps, ENTRY_LOAD_EFER);
-        if load_efer {
-            exit_wanted |= EXIT_LOAD_HOST_EFER | EXIT_SAVE_EFER;
+        // EFER and PAT are switched by the CPU on every entry and exit
+        // (every EPT-capable CPU can).
+        let exit_ctls = ctrl::adjust(
+            EXIT_HOST_ADDRESS_SPACE_SIZE
+                | EXIT_SAVE_PAT
+                | EXIT_LOAD_HOST_PAT
+                | EXIT_SAVE_EFER
+                | EXIT_LOAD_HOST_EFER,
+            exit_caps,
+        )
+        .map_err(|refused| alloc::format!("exit controls: the CPU refuses bits {refused:#x}"))?;
+        let entry_ctls =
+            ctrl::adjust(ENTRY_LOAD_PAT | ENTRY_LOAD_EFER, entry_caps).map_err(|refused| {
+                alloc::format!("entry controls: the CPU refuses bits {refused:#x}")
+            })?;
+
+        // MSRs: all exit but the guest's own (syscall, segment bases,
+        // PAT, which the VMCS switches).
+        let msr_bitmap = pm.alloc_page()?;
+        vm::fill_ones(msr_bitmap, 1);
+        for m in msr::PASS_THROUGH.iter().chain(&[IA32_PAT]) {
+            if let Some((read, write, bit)) = msr::vmx_msr_bitmap_position(*m) {
+                vm::clear_bit(msr_bitmap, read, bit);
+                vm::clear_bit(msr_bitmap, write, bit);
+            }
         }
-        let exit_ctls = ctrl::adjust(exit_wanted, exit_caps).map_err(|refused| {
-            alloc::format!("exit controls: the CPU refuses bits {refused:#x}")
-        })?;
-        let entry_wanted = if load_efer { ENTRY_LOAD_EFER } else { 0 };
-        let entry_ctls = ctrl::adjust(entry_wanted, entry_caps).map_err(|refused| {
-            alloc::format!("entry controls: the CPU refuses bits {refused:#x}")
-        })?;
+        w(MSR_BITMAP, msr_bitmap)?;
 
         w(PIN_BASED_CONTROLS, u64::from(pin))?;
         w(PROC_BASED_CONTROLS, u64::from(proc))?;
@@ -268,15 +303,20 @@ impl VmxVcpu {
         w(ENTRY_MSR_LOAD_COUNT, 0)?;
         w(ENTRY_INTERRUPTION_INFO, 0)?;
         w(TSC_OFFSET, 0)?;
-        // CR0: the guest may change anything but NE, which VMX needs set;
-        // CR4: VMXE is ours. Writes to those bits exit and are shadowed.
-        const CR0_NE: u64 = 1 << 5;
-        w(CR0_GUEST_HOST_MASK, CR0_NE)?;
+        // CR0: NE is VMX's, PG switches long mode on and off; CR4: VMXE
+        // is ours. Writes to those bits exit and are shadowed.
+        w(CR0_GUEST_HOST_MASK, CR0_NE | msr::CR0_PG)?;
         w(CR0_READ_SHADOW, 0)?;
         w(CR4_GUEST_HOST_MASK, CR4_VMXE)?;
         w(CR4_READ_SHADOW, 0)?;
 
-        // Host state: this kernel, now.
+        // Host state: this kernel, now. CR4.OSXSAVE lets the exit
+        // handler run XSETBV for the guest.
+        if cpu::cpuid(1, 0).ecx & (1 << 26) != 0 {
+            // SAFETY: XSAVE is supported; the kernel itself uses no
+            // extended state.
+            unsafe { cpu::write_cr4(cpu::read_cr4() | msr::CR4_OSXSAVE) };
+        }
         w(HOST_CR0, cpu::read_cr0())?;
         w(HOST_CR3, host.cr3)?;
         w(HOST_CR4, cpu::read_cr4())?;
@@ -298,9 +338,8 @@ impl VmxVcpu {
             w(HOST_SYSENTER_CS, cpu::rdmsr(IA32_SYSENTER_CS))?;
             w(HOST_SYSENTER_ESP, cpu::rdmsr(IA32_SYSENTER_ESP))?;
             w(HOST_SYSENTER_EIP, cpu::rdmsr(IA32_SYSENTER_EIP))?;
-            if load_efer {
-                w(HOST_EFER, cpu::rdmsr(IA32_EFER))?;
-            }
+            w(HOST_EFER, cpu::rdmsr(IA32_EFER))?;
+            w(HOST_PAT, cpu::rdmsr(IA32_PAT))?;
         }
         w(HOST_TR_BASE, host.gdt.tss_base)?;
         w(HOST_GDTR_BASE, host.gdt.gdt_base)?;
@@ -383,14 +422,16 @@ impl VmxVcpu {
         w(GUEST_INTERRUPTIBILITY, 0)?;
         w(GUEST_ACTIVITY_STATE, 0)?;
         w(GUEST_DEBUGCTL, 0)?;
-        if load_efer {
-            w(GUEST_EFER, 0)?;
-        }
+        w(GUEST_EFER, 0)?;
+        w(GUEST_PAT, RESET_PAT)?;
         w(VMCS_LINK_POINTER, u64::MAX)?;
 
         Ok(VmxVcpu {
             regs: GuestRegs::default(),
+            memory: *gm,
             launched: false,
+            entry_ctls,
+            cr8: 0,
             cr0_fixed0,
             cr0_fixed1,
             cr4_fixed0,
@@ -401,35 +442,72 @@ impl VmxVcpu {
         })
     }
 
-    /// A `mov crN` the CPU trapped because it touched a masked bit:
-    /// apply it to the real register under the fixed bits and let the
-    /// guest read back what it wrote.
-    fn cr_access(&mut self, access: CrAccess) -> Result<ExitKind, String> {
-        let value = match access.kind {
-            CrAccessKind::MovToCr => {
-                // Register 4 is rsp, which lives in the VMCS.
-                match gpr(&self.regs, access.reg) {
-                    Some(v) => v,
-                    None => r(GUEST_RSP)?,
-                }
+    /// Guest register `n` of a `mov` to or from a control register
+    /// (register 4 is rsp, which lives in the VMCS).
+    fn read_gpr(&mut self, n: u8) -> Result<u64, String> {
+        match gpr(&mut self.regs, n) {
+            Some(v) => Ok(*v),
+            None => r(GUEST_RSP),
+        }
+    }
+
+    fn write_gpr(&mut self, n: u8, value: u64) -> Result<(), String> {
+        match gpr(&mut self.regs, n) {
+            Some(v) => {
+                *v = value;
+                Ok(())
             }
-            CrAccessKind::Lmsw(bits) => (r(CR0_READ_SHADOW)? & !0xf) | u64::from(bits & 0xf),
+            None => w(GUEST_RSP, value),
+        }
+    }
+
+    /// A control-register access the CPU trapped: a `mov` to CR0 or CR4
+    /// that touched a masked bit, `clts`/`lmsw`, or a CR3/CR8 access
+    /// (CPUs without the TRUE controls cannot stop those exiting).
+    fn cr_access(&mut self, access: CrAccess) -> Result<ExitKind, String> {
+        let long_mode = r(GUEST_EFER)? & msr::EFER_LMA != 0;
+        let value = match access.kind {
+            CrAccessKind::MovToCr if long_mode => self.read_gpr(access.reg)?,
+            // Outside long mode the operand is 32 bits.
+            CrAccessKind::MovToCr => self.read_gpr(access.reg)? & 0xffff_ffff,
+            // LMSW loads PE, MP, EM and TS, but cannot clear PE.
+            CrAccessKind::Lmsw(bits) => {
+                let shadow = r(CR0_READ_SHADOW)?;
+                (shadow & !0xe) | u64::from(bits & 0xf)
+            }
             CrAccessKind::Clts => r(CR0_READ_SHADOW)? & !(1 << 3),
             CrAccessKind::MovFromCr => {
-                // Only CR3 and CR8 can exit this way; neither is masked.
-                return Ok(ExitKind::Unhandled(alloc::format!(
-                    "mov from cr{}",
-                    access.cr
-                )));
+                let value = match access.cr {
+                    3 => r(GUEST_CR3)?,
+                    8 => self.cr8,
+                    other => return Ok(ExitKind::Unhandled(alloc::format!("mov from cr{other}"))),
+                };
+                self.write_gpr(access.reg, value)?;
+                self.skip_instruction()?;
+                return Ok(ExitKind::Internal);
             }
         };
         match (access.cr, access.kind) {
             (0, _) => {
-                const PE_PG: u64 = 1 | (1 << 31);
+                let efer = r(GUEST_EFER)?;
+                let cr4 = r(GUEST_CR4)?;
+                let Some(new_efer) = msr::cr0_write(efer, cr4, value) else {
+                    self.inject_exception(GP, Some(0))?;
+                    return Ok(ExitKind::Internal);
+                };
+                w(GUEST_EFER, new_efer)?;
+                self.entry_ctls = if new_efer & msr::EFER_LMA != 0 {
+                    self.entry_ctls | ENTRY_IA32E_MODE
+                } else {
+                    self.entry_ctls & !ENTRY_IA32E_MODE
+                };
+                w(ENTRY_CONTROLS, u64::from(self.entry_ctls))?;
                 w(CR0_READ_SHADOW, value)?;
+                // Unrestricted guest: PE and PG are the guest's to clear.
+                let pe_pg = msr::CR0_PE | msr::CR0_PG;
                 w(
                     GUEST_CR0,
-                    ctrl::fixed_cr(value, self.cr0_fixed0 & !PE_PG, self.cr0_fixed1),
+                    ctrl::fixed_cr(value, self.cr0_fixed0 & !pe_pg, self.cr0_fixed1),
                 )?;
             }
             (4, CrAccessKind::MovToCr) => {
@@ -440,6 +518,11 @@ impl VmxVcpu {
                 )?;
             }
             (3, CrAccessKind::MovToCr) => w(GUEST_CR3, value)?,
+            (8, CrAccessKind::MovToCr) if value <= 0xf => self.cr8 = value,
+            (8, CrAccessKind::MovToCr) => {
+                self.inject_exception(GP, Some(0))?;
+                return Ok(ExitKind::Internal);
+            }
             _ => {
                 return Ok(ExitKind::Unhandled(alloc::format!(
                     "access to cr{}",
@@ -447,6 +530,47 @@ impl VmxVcpu {
                 )))
             }
         }
+        self.load_pdptes()?;
+        self.skip_instruction()?;
+        Ok(ExitKind::Internal)
+    }
+
+    /// After a control register write we emulated: if the guest is now in
+    /// PAE paging outside long mode, the CPU takes its four PDPTEs from
+    /// the VMCS, so load them from the table CR3 points at.
+    fn load_pdptes(&mut self) -> Result<(), String> {
+        let pae_paging = r(GUEST_CR0)? & msr::CR0_PG != 0
+            && r(GUEST_CR4)? & msr::CR4_PAE != 0
+            && r(GUEST_EFER)? & msr::EFER_LMA == 0;
+        if !pae_paging {
+            return Ok(());
+        }
+        let table = r(GUEST_CR3)? & 0xffff_ffe0;
+        for (i, field) in GUEST_PDPTE.iter().enumerate() {
+            let gpa = table + 8 * i as u64;
+            let entry = self.memory.read_u64(gpa).ok_or_else(|| {
+                alloc::format!("PAE page directory pointer at {gpa:#x} is outside guest memory")
+            })?;
+            w(*field, entry)?;
+        }
+        Ok(())
+    }
+
+    /// XSETBV, which always exits: check the value as the CPU would and
+    /// load it, so XCR0 is the guest's while it runs (the kernel uses no
+    /// extended state itself).
+    fn xsetbv(&mut self) -> Result<ExitKind, String> {
+        let xcr = self.regs.rcx as u32;
+        let value = (self.regs.rdx << 32) | (self.regs.rax & 0xffff_ffff);
+        let leaf = cpu::cpuid(0xd, 0);
+        let supported = (u64::from(leaf.edx) << 32) | u64::from(leaf.eax);
+        if xcr != 0 || !msr::xcr0_valid(value, supported) {
+            self.inject_exception(GP, Some(0))?;
+            return Ok(ExitKind::Internal);
+        }
+        // SAFETY: host CR4.OSXSAVE was set in `new` (the guest could not
+        // execute XSETBV without XSAVE), and the value passed the checks.
+        unsafe { cpu::xsetbv(0, value) };
         self.skip_instruction()?;
         Ok(ExitKind::Internal)
     }
@@ -513,6 +637,7 @@ impl Vcpu for VmxVcpu {
             30 => ExitKind::Io(IoAccess::from_vmx(self.exit_qualification)),
             31 => ExitKind::Msr { write: false },
             32 => ExitKind::Msr { write: true },
+            55 => self.xsetbv()?,
             48 => ExitKind::Unhandled(alloc::format!(
                 "EPT violation at guest-physical {:#x} (qualification {:#x})",
                 r(GUEST_PHYSICAL_ADDRESS)?,
@@ -533,6 +658,39 @@ impl Vcpu for VmxVcpu {
     fn skip_instruction(&mut self) -> Result<(), String> {
         let rip = r(GUEST_RIP)?;
         w(GUEST_RIP, rip + self.exit_instruction_len)
+    }
+
+    fn msr(&mut self, which: u32, write: Option<u64>) -> Result<MsrAccess, String> {
+        if which != IA32_EFER {
+            // PAT never exits: the bitmap passes it through.
+            return Ok(MsrAccess::NotMine);
+        }
+        let current = r(GUEST_EFER)?;
+        let Some(value) = write else {
+            return Ok(MsrAccess::Read(current));
+        };
+        let paging = r(GUEST_CR0)? & msr::CR0_PG != 0;
+        Ok(match msr::efer_write(current, value, paging) {
+            Some(efer) => {
+                w(GUEST_EFER, efer)?;
+                MsrAccess::Written
+            }
+            None => MsrAccess::Fault,
+        })
+    }
+
+    fn inject_exception(&mut self, vector: u8, error: Option<u32>) -> Result<(), String> {
+        let mut info = u64::from(vector) | INTR_TYPE_HW_EXCEPTION | INTR_VALID;
+        // Real mode pushes no error code (and VM entry refuses one).
+        if let Some(code) = error.filter(|_| r(GUEST_CR0).is_ok_and(|cr0| cr0 & msr::CR0_PE != 0)) {
+            info |= INTR_ERROR_VALID;
+            w(ENTRY_EXCEPTION_ERROR_CODE, u64::from(code))?;
+        }
+        w(ENTRY_INTERRUPTION_INFO, info)
+    }
+
+    fn osxsave(&self) -> bool {
+        r(GUEST_CR4).is_ok_and(|cr4| cr4 & msr::CR4_OSXSAVE != 0)
     }
 
     fn describe(&self) -> Vec<String> {

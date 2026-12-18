@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: BSD-3-Clause
-//! The CPUID a guest sees: the host's, with the virtualisation extensions
-//! hidden (a guest must not try to become a hypervisor itself), the
-//! performance counters hidden, a single logical processor, and the
-//! hypervisor leaf that tells the guest who runs it.
+//! The CPUID a guest sees: the host's, minus what this kernel does not
+//! virtualise. Hidden are the virtualisation extensions (a guest must not
+//! try to become a hypervisor itself), the local APIC and its timers (the
+//! guest gets the legacy PIC and PIT), machine checks, MTRRs, thermal and
+//! power management, performance counters, the speculation-control MSRs
+//! (writes to them would be dropped, so claiming them would be a lie),
+//! and the supervisor state of XSAVES. The guest sees one logical
+//! processor and the hypervisor leaf that tells it who runs it.
 
 /// The four CPUID result registers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -20,14 +24,39 @@ pub const HYPERVISOR_LEAF: u32 = 0x4000_0000;
 /// What the guest reads at [`HYPERVISOR_LEAF`] (bhyve's is "bhyve bhyve ").
 pub const SIGNATURE: &[u8; 12] = b"JuanitOS hv ";
 
-/// Leaf 1 ecx: MONITOR/MWAIT, VMX, SMX, PDCM (perf/debug capability).
-const LEAF1_ECX_HIDE: u32 = (1 << 3) | (1 << 5) | (1 << 6) | (1 << 15);
-/// Leaf 1 ecx bit 31: a hypervisor is present.
+const fn bits(mut list: &[u32]) -> u32 {
+    let mut mask = 0;
+    while let [bit, rest @ ..] = list {
+        mask |= 1 << *bit;
+        list = rest;
+    }
+    mask
+}
+
+/// Leaf 1 ecx: DTES64, MONITOR, DS-CPL, VMX, SMX, EST, TM2, PDCM,
+/// x2APIC, TSC-deadline, OSXSAVE (set from the guest's CR4 instead).
+const LEAF1_ECX_HIDE: u32 = bits(&[2, 3, 4, 5, 6, 7, 8, 15, 21, 24, 27]);
 const LEAF1_ECX_HYPERVISOR: u32 = 1 << 31;
-/// Leaf 7 ebx bit 2: SGX.
-const LEAF7_EBX_HIDE: u32 = 1 << 2;
-/// Extended leaf 1 ecx bit 2: SVM.
-const EXT1_ECX_HIDE: u32 = 1 << 2;
+const LEAF1_ECX_OSXSAVE: u32 = 1 << 27;
+/// Leaf 1 edx: MCE, APIC, MTRR, MCA, DS, ACPI, TM, PBE.
+const LEAF1_EDX_HIDE: u32 = bits(&[7, 9, 12, 14, 21, 22, 29, 31]);
+/// Leaf 7 ebx: SGX, INVPCID (needs a VMX control), RDT-M, RDT-A, PT.
+const LEAF7_EBX_HIDE: u32 = bits(&[2, 10, 12, 15, 25]);
+/// Leaf 7 ecx: PKU, OSPKE, WAITPKG, CET shadow stacks.
+const LEAF7_ECX_HIDE: u32 = bits(&[3, 4, 5, 7]);
+/// Leaf 7 edx: CET IBT, IBRS/IBPB, STIBP, ARCH_CAPABILITIES, SSBD.
+const LEAF7_EDX_HIDE: u32 = bits(&[20, 26, 27, 29, 31]);
+/// Leaf 0xD sub-leaf 1 eax: XSAVES/XRSTORS.
+const XSAVE1_EAX_HIDE: u32 = 1 << 3;
+/// Extended leaf 1 ecx: SVM, IBS, SKINIT, WDT, LWP, the core,
+/// northbridge and L2 performance counters.
+const EXT1_ECX_HIDE: u32 = bits(&[2, 10, 12, 13, 15, 23, 24, 28]);
+/// Extended leaf 1 edx: APIC, MTRR, MCE, MCA (AMD mirrors leaf 1).
+const EXT1_EDX_HIDE: u32 = bits(&[7, 9, 12, 14]);
+/// Extended leaf 7 edx: only the invariant TSC stays.
+const EXT7_EDX_KEEP: u32 = 1 << 8;
+/// Extended leaf 8 ebx: IBPB, IBRS, STIBP, SSBD, VIRT_SSBD.
+const EXT8_EBX_HIDE: u32 = bits(&[12, 14, 15, 24, 25]);
 
 fn word(bytes: &[u8]) -> u32 {
     let mut w = [0u8; 4];
@@ -35,21 +64,38 @@ fn word(bytes: &[u8]) -> u32 {
     u32::from_le_bytes(w)
 }
 
-/// The guest's view of `leaf`/`subleaf`, given what the host CPU returns.
-pub fn guest_view(leaf: u32, subleaf: u32, host: Regs) -> Regs {
+/// The guest's view of `leaf`/`subleaf`, given what the host CPU returns
+/// and whether the guest has set CR4.OSXSAVE.
+pub fn guest_view(leaf: u32, subleaf: u32, host: Regs, osxsave: bool) -> Regs {
     match leaf {
         1 => Regs {
             // One logical processor per package, APIC id 0.
             ebx: (host.ebx & 0x0000_ffff) | (1 << 16),
-            ecx: (host.ecx & !LEAF1_ECX_HIDE) | LEAF1_ECX_HYPERVISOR,
+            ecx: (host.ecx & !LEAF1_ECX_HIDE)
+                | LEAF1_ECX_HYPERVISOR
+                | if osxsave && host.ecx & (1 << 26) != 0 {
+                    LEAF1_ECX_OSXSAVE
+                } else {
+                    0
+                },
+            edx: host.edx & !LEAF1_EDX_HIDE,
             ..host
         },
+        // Thermal and power management; architectural performance
+        // monitoring; extended topology (one processor needs none).
+        6 | 0xa | 0xb | 0x1f => Regs::default(),
         7 if subleaf == 0 => Regs {
             ebx: host.ebx & !LEAF7_EBX_HIDE,
+            ecx: host.ecx & !LEAF7_ECX_HIDE,
+            edx: host.edx & !LEAF7_EDX_HIDE,
             ..host
         },
-        // Architectural performance monitoring: none.
-        0xa => Regs::default(),
+        0xd if subleaf == 1 => Regs {
+            eax: host.eax & !XSAVE1_EAX_HIDE,
+            ecx: 0,
+            edx: 0,
+            ..host
+        },
         HYPERVISOR_LEAF => Regs {
             eax: HYPERVISOR_LEAF,
             ebx: word(&SIGNATURE[0..4]),
@@ -59,10 +105,21 @@ pub fn guest_view(leaf: u32, subleaf: u32, host: Regs) -> Regs {
         0x4000_0001..=0x4000_00ff => Regs::default(),
         0x8000_0001 => Regs {
             ecx: host.ecx & !EXT1_ECX_HIDE,
+            edx: host.edx & !EXT1_EDX_HIDE,
             ..host
         },
-        // SVM features: none.
-        0x8000_000a => Regs::default(),
+        0x8000_0007 => Regs {
+            edx: host.edx & EXT7_EDX_KEEP,
+            ..Regs::default()
+        },
+        0x8000_0008 => Regs {
+            ebx: host.ebx & !EXT8_EBX_HIDE,
+            // One core.
+            ecx: 0,
+            ..host
+        },
+        // SVM features; encrypted memory.
+        0x8000_000a | 0x8000_001f => Regs::default(),
         _ => host,
     }
 }
@@ -82,38 +139,95 @@ mod tests {
 
     #[test]
     fn leaf_1_hides_vmx_and_announces_hypervisor() {
-        let g = guest_view(1, 0, all());
+        let g = guest_view(1, 0, all(), false);
         assert_eq!(g.ecx & (1 << 5), 0, "VMX hidden");
         assert_eq!(g.ecx & (1 << 3), 0, "MONITOR hidden");
+        assert_eq!(g.ecx & (1 << 21), 0, "x2APIC hidden");
+        assert_eq!(g.ecx & (1 << 24), 0, "TSC deadline hidden");
+        assert_eq!(g.ecx & (1 << 27), 0, "OSXSAVE follows the guest");
+        assert_ne!(g.ecx & (1 << 26), 0, "XSAVE kept");
         assert_ne!(g.ecx & (1 << 31), 0, "hypervisor bit set");
         assert_eq!(g.ebx >> 16, 1, "one logical CPU, APIC id 0");
         assert_eq!(g.ebx & 0xffff, 0xffff);
-        assert_eq!(g.edx, 0xffff_ffff);
-        let g = guest_view(1, 0, Regs::default());
-        assert_eq!(g.ecx, 1 << 31);
+        assert_eq!(g.edx & (1 << 9), 0, "APIC hidden");
+        assert_eq!(g.edx & (1 << 12), 0, "MTRR hidden");
+        assert_eq!(g.edx & (1 << 7), 0, "MCE hidden");
+        assert_ne!(g.edx & (1 << 4), 0, "TSC kept");
+        assert_ne!(g.edx & (1 << 16), 0, "PAT kept");
+        let g = guest_view(1, 0, Regs::default(), true);
+        assert_eq!(g.ecx, 1 << 31, "no OSXSAVE without XSAVE");
+        let g = guest_view(1, 0, all(), true);
+        assert_ne!(g.ecx & (1 << 27), 0);
     }
 
     #[test]
     fn hypervisor_leaf_signature() {
-        let g = guest_view(HYPERVISOR_LEAF, 0, Regs::default());
+        let g = guest_view(HYPERVISOR_LEAF, 0, Regs::default(), false);
         assert_eq!(g.eax, HYPERVISOR_LEAF);
         let mut s = [0u8; 12];
         s[..4].copy_from_slice(&g.ebx.to_le_bytes());
         s[4..8].copy_from_slice(&g.ecx.to_le_bytes());
         s[8..].copy_from_slice(&g.edx.to_le_bytes());
         assert_eq!(&s, SIGNATURE);
-        assert_eq!(guest_view(0x4000_0001, 0, all()), Regs::default());
+        assert_eq!(guest_view(0x4000_0001, 0, all(), false), Regs::default());
     }
 
     #[test]
-    fn other_leaves() {
-        assert_eq!(guest_view(0xa, 0, all()), Regs::default());
-        assert_eq!(guest_view(0x8000_000a, 0, all()), Regs::default());
-        assert_eq!(guest_view(7, 0, all()).ebx & (1 << 2), 0);
-        assert_eq!(guest_view(7, 1, all()), all());
-        assert_eq!(guest_view(0x8000_0001, 0, all()).ecx & (1 << 2), 0);
-        assert_eq!(guest_view(0, 0, all()), all());
-        assert_eq!(guest_view(0x8000_0002, 0, all()), all());
+    fn leaf_7() {
+        let g = guest_view(7, 0, all(), false);
+        for bit in [2, 10, 12, 15, 25] {
+            assert_eq!(g.ebx & (1 << bit), 0, "ebx bit {bit}");
+        }
+        for bit in [3, 4, 5, 7] {
+            assert_eq!(g.ecx & (1 << bit), 0, "ecx bit {bit}");
+        }
+        for bit in [20, 26, 27, 29, 31] {
+            assert_eq!(g.edx & (1 << bit), 0, "edx bit {bit}");
+        }
+        assert_ne!(g.ebx & (1 << 5), 0, "AVX2 kept");
+        assert_eq!(guest_view(7, 1, all(), false), all());
+    }
+
+    #[test]
+    fn xsave_leaf() {
+        let g = guest_view(0xd, 1, all(), false);
+        assert_eq!(g.eax, !(1 << 3));
+        assert_eq!((g.ecx, g.edx), (0, 0));
+        assert_eq!(g.ebx, 0xffff_ffff);
+        assert_eq!(guest_view(0xd, 0, all(), false), all());
+    }
+
+    #[test]
+    fn extended_leaves() {
+        let g = guest_view(0x8000_0001, 0, all(), false);
+        for bit in [2, 10, 12, 13, 15, 23, 24, 28] {
+            assert_eq!(g.ecx & (1 << bit), 0, "ecx bit {bit}");
+        }
+        for bit in [7, 9, 12, 14] {
+            assert_eq!(g.edx & (1 << bit), 0, "edx bit {bit}");
+        }
+        assert_ne!(g.edx & (1 << 29), 0, "long mode kept");
+        let g = guest_view(0x8000_0007, 0, all(), false);
+        assert_eq!(
+            g,
+            Regs {
+                edx: 1 << 8,
+                ..Regs::default()
+            }
+        );
+        let g = guest_view(0x8000_0008, 0, all(), false);
+        assert_eq!(g.eax, 0xffff_ffff, "address sizes kept");
+        assert_eq!(g.ecx, 0, "one core");
+        assert_eq!(g.ebx & (1 << 12), 0, "IBPB hidden");
+    }
+
+    #[test]
+    fn zeroed_leaves() {
+        for leaf in [6, 0xa, 0xb, 0x1f, 0x8000_000a, 0x8000_001f] {
+            assert_eq!(guest_view(leaf, 0, all(), false), Regs::default());
+        }
+        assert_eq!(guest_view(0, 0, all(), false), all());
+        assert_eq!(guest_view(0x8000_0002, 0, all(), false), all());
         assert_eq!(word(&[1]), 0);
     }
 }

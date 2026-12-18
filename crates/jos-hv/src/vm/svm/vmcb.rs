@@ -14,8 +14,14 @@ pub const EXITCODE: u64 = 0x070;
 pub const EXITINFO1: u64 = 0x078;
 pub const EXITINFO2: u64 = 0x080;
 pub const NP_ENABLE: u64 = 0x090;
+pub const EVENTINJ: u64 = 0x0a8;
 pub const N_CR3: u64 = 0x0b0;
 pub const NRIP: u64 = 0x0c8;
+
+// EVENTINJ: vector, type (bits 10:8), error code valid, valid, error code.
+pub const EVENT_TYPE_EXCEPTION: u64 = 3 << 8;
+pub const EVENT_ERROR_VALID: u64 = 1 << 11;
+pub const EVENT_VALID: u64 = 1 << 31;
 
 // INTERCEPT_MISC1 bits.
 pub const INTERCEPT_INTR: u32 = 1 << 0;

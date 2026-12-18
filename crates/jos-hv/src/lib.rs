@@ -11,6 +11,8 @@
 //! - [`decode`]: the exit qualification of VM exits (I/O ports, control
 //!   registers) in both the Intel and the AMD encoding;
 //! - [`cpuid`]: the CPUID the guest sees;
+//! - [`msr`]: the model-specific registers the guest sees, and the
+//!   checks on the control-register and EFER writes that switch modes;
 //! - [`layout`]: physical memory (the firmware memory map, page-table
 //!   arithmetic, EPT and NPT entries) and the guest's address space;
 //! - [`seg`]: segment descriptors for a guest starting in real mode;
@@ -37,6 +39,7 @@ pub mod ctrl;
 pub mod decode;
 pub mod guest_io;
 pub mod layout;
+pub mod msr;
 pub mod seg;
 pub mod stats;
 

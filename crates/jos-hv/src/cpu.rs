@@ -70,6 +70,15 @@ pub unsafe fn wrmsr(msr: u32, value: u64) {
     asm!("wrmsr", in("ecx") msr, in("eax") lo, in("edx") hi, options(nomem, nostack, preserves_flags));
 }
 
+/// # Safety
+/// CR4.OSXSAVE must be set and `value` an XCR0 the CPU accepts
+/// ([`jos_hv::msr::xcr0_valid`]), else #GP.
+pub unsafe fn xsetbv(xcr: u32, value: u64) {
+    let lo = value as u32;
+    let hi = (value >> 32) as u32;
+    asm!("xsetbv", in("ecx") xcr, in("eax") lo, in("edx") hi, options(nomem, nostack, preserves_flags));
+}
+
 pub fn read_cr0() -> u64 {
     let v: u64;
     // SAFETY: reading a control register has no side effects.

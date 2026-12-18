@@ -3,9 +3,11 @@
 //! tables over the guest's memory, and the guest started in real mode
 //! (SVM has always run real-mode guests natively).
 //!
-//! Every I/O port and every MSR is intercepted through all-ones
-//! permission maps, so the guest's view of devices is entirely what
-//! [`crate::vm`] emulates.
+//! Every I/O port is intercepted through an all-ones permission map, so
+//! the guest's view of devices is entirely what [`crate::vm`] emulates.
+//! So is every MSR but the syscall and segment-base ones, which
+//! VMLOAD/VMSAVE switch ([`jos_hv::msr::PASS_THROUGH`]). The guest's
+//! control registers are its own: SVM switches paging modes natively.
 
 mod entry;
 mod vmcb;
@@ -15,12 +17,13 @@ use alloc::vec::Vec;
 
 use jos_hv::decode::{self, IoAccess};
 use jos_hv::layout::{self, GUEST_ENTRY_IP, GUEST_STACK_SP, PAGE};
+use jos_hv::msr;
 use jos_hv::seg::{Segment, Segments};
 
 use self::vmcb::*;
 use crate::cpu;
 use crate::mem::PhysMemory;
-use crate::vm::{self, Exit, ExitKind, GuestMemory, GuestRegs, Vcpu};
+use crate::vm::{self, Exit, ExitKind, GuestMemory, GuestRegs, MsrAccess, Vcpu};
 
 /// Is AMD-V there and usable? Returns what was found, for the log.
 pub fn probe() -> Result<Vec<String>, String> {
@@ -62,13 +65,6 @@ pub struct SvmVcpu {
     exit_info2: u64,
 }
 
-/// Fill `pages` pages at `phys` with ones (an all-intercepting bitmap).
-fn fill_ones(phys: u64, pages: u64) {
-    let len = usize::try_from(pages * PAGE).unwrap_or(0);
-    // SAFETY: the pages were just allocated for this and are identity-mapped.
-    unsafe { core::ptr::write_bytes(phys as *mut u8, 0xff, len) };
-}
-
 /// # Safety
 /// `vmcb` is the VMCB page.
 unsafe fn write_segment(vmcb: u64, at: u64, seg: &Segment) {
@@ -88,8 +84,14 @@ impl SvmVcpu {
         // CPU may read past the end. MSR permission map: 8 KiB.
         let iopm = pm.alloc_zeroed(3, PAGE)?;
         let msrpm = pm.alloc_zeroed(2, PAGE)?;
-        fill_ones(iopm, 3);
-        fill_ones(msrpm, 2);
+        vm::fill_ones(iopm, 3);
+        vm::fill_ones(msrpm, 2);
+        for m in msr::PASS_THROUGH {
+            if let Some((byte, bit)) = msr::svm_msrpm_position(m) {
+                vm::clear_bit(msrpm, byte, bit);
+                vm::clear_bit(msrpm, byte, bit + 1);
+            }
+        }
 
         // SAFETY: probe() passed, so the MSRs exist; hsave is ours.
         unsafe {
@@ -150,7 +152,7 @@ impl SvmVcpu {
             write::<u32>(vmcb, SEG_IDTR + SEG_LIMIT, 0xffff);
             write::<u8>(vmcb, CPL, 0);
             // VMRUN insists on SVME in the guest's EFER; the guest never
-            // sees it since every MSR is intercepted.
+            // sees it since EFER is intercepted.
             write::<u64>(vmcb, EFER, EFER_SVME);
             // Reset CR0: CD, NW, ET.
             write::<u64>(vmcb, CR0, 0x6000_0010);
@@ -180,6 +182,11 @@ impl SvmVcpu {
     fn field(&self, offset: u64) -> u64 {
         // SAFETY: the VMCB is ours and `offset` a documented 64-bit field.
         unsafe { read::<u64>(self.vmcb, offset) }
+    }
+
+    fn set_field(&mut self, offset: u64, value: u64) {
+        // SAFETY: as in `field`.
+        unsafe { write::<u64>(self.vmcb, offset, value) }
     }
 }
 
@@ -243,9 +250,51 @@ impl Vcpu for SvmVcpu {
                 ))
             }
         };
-        // SAFETY: the VMCB is ours.
-        unsafe { write::<u64>(self.vmcb, RIP, next) };
+        self.set_field(RIP, next);
         Ok(())
+    }
+
+    fn msr(&mut self, which: u32, write: Option<u64>) -> Result<MsrAccess, String> {
+        Ok(match (which, write) {
+            (msr::EFER, None) => MsrAccess::Read(self.field(EFER) & !EFER_SVME),
+            (msr::EFER, Some(value)) => {
+                let current = self.field(EFER) & !EFER_SVME;
+                let paging = self.field(CR0) & msr::CR0_PG != 0;
+                match msr::efer_write(current, value, paging) {
+                    Some(efer) => {
+                        self.set_field(EFER, efer | EFER_SVME);
+                        MsrAccess::Written
+                    }
+                    None => MsrAccess::Fault,
+                }
+            }
+            (msr::PAT, None) => MsrAccess::Read(self.field(G_PAT)),
+            (msr::PAT, Some(value)) if msr::pat_valid(value) => {
+                self.set_field(G_PAT, value);
+                MsrAccess::Written
+            }
+            (msr::PAT, Some(_)) => MsrAccess::Fault,
+            _ => MsrAccess::NotMine,
+        })
+    }
+
+    fn inject_exception(&mut self, vector: u8, error: Option<u32>) -> Result<(), String> {
+        // Real mode pushes no error code.
+        let error = match error {
+            Some(code) if self.field(CR0) & msr::CR0_PE != 0 => {
+                EVENT_ERROR_VALID | (u64::from(code) << 32)
+            }
+            _ => 0,
+        };
+        self.set_field(
+            EVENTINJ,
+            u64::from(vector) | EVENT_TYPE_EXCEPTION | EVENT_VALID | error,
+        );
+        Ok(())
+    }
+
+    fn osxsave(&self) -> bool {
+        self.field(CR4) & msr::CR4_OSXSAVE != 0
     }
 
     fn describe(&self) -> Vec<String> {
