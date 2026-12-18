@@ -596,8 +596,8 @@ impl VmxVcpu {
         };
         let exception =
             (delivering && (vectoring >> 8) & 7 == TYPE_HW_EXCEPTION).then_some(vectoring as u8);
-        let (vector, error) = match reflect(exception) {
-            Reflect::PageFault => (VECTOR_PF, error),
+        let (vector, error) = match reflect(VECTOR_PF, exception) {
+            Reflect::Deliver => (VECTOR_PF, error),
             Reflect::DoubleFault => (VECTOR_DF, 0),
             Reflect::Shutdown => return Ok(ExitKind::TripleFault),
         };

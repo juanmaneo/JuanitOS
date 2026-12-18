@@ -869,6 +869,10 @@ impl Vcpu for VmxVcpu {
         r(GUEST_CR4).is_ok_and(|cr4| cr4 & msr::CR4_OSXSAVE != 0)
     }
 
+    fn shadow_paging(&self) -> bool {
+        self.shadow.is_some()
+    }
+
     fn describe(&self) -> Vec<String> {
         let mut lines = Vec::new();
         let field = |f: u64| r(f).unwrap_or(u64::MAX);

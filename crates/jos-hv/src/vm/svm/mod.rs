@@ -480,6 +480,10 @@ impl Vcpu for SvmVcpu {
         self.field(CR4) & msr::CR4_OSXSAVE != 0
     }
 
+    fn shadow_paging(&self) -> bool {
+        self.shadow.is_some()
+    }
+
     fn describe(&self) -> Vec<String> {
         // SAFETY: the VMCB is ours.
         let sel = |at: u64| unsafe { read::<u16>(self.vmcb, at + SEG_SELECTOR) };

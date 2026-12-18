@@ -5,7 +5,8 @@
 //! read-only shadow entry is how a first write is caught, to set the
 //! guest's dirty bit), PAE always on (the shadow tables are PAE or
 //! four-level), and none of the TLB features the shadow tables do not
-//! use (global pages, PCIDs).
+//! use (global pages, PCIDs: the guest's PCIDs select shadow tables
+//! instead, see [`pcid`]).
 //!
 //! The checks are the architectural ones for `mov cr0`/`mov cr4` (SDM
 //! vol. 3, 2.5; APM vol. 2, 3.1): a write that would #GP on hardware is
@@ -38,6 +39,8 @@ pub const CR4_SMAP: u64 = 1 << 21;
 
 /// CR3 bit 63 with PCIDs: do not flush the new PCID's translations.
 const CR3_NO_FLUSH: u64 = 1 << 63;
+/// CR3 bits no CPU implements (above the 52-bit physical address).
+const CR3_RESERVED: u64 = 0x7ff0_0000_0000_0000;
 
 /// The CR4 bits a guest may ever set (if the CPU has them). Not LA57
 /// (the shadow tables have four levels), protection keys or the
@@ -127,12 +130,29 @@ pub fn cr4_write(p: &Paging, value: u64, supported: u64) -> Option<u64> {
     Some(value)
 }
 
-/// `mov cr3`: what the guest reads back (the no-flush bit is not kept).
-pub fn cr3_write(p: &Paging, value: u64) -> u64 {
-    if p.cr4 & CR4_PCIDE != 0 {
+/// `mov cr3`: what the guest reads back (the no-flush bit is not kept),
+/// or `None` for a #GP.
+pub fn cr3_write(p: &Paging, value: u64) -> Option<u64> {
+    let cr3 = if p.cr4 & CR4_PCIDE != 0 {
         value & !CR3_NO_FLUSH
     } else {
         value
+    };
+    (cr3 & (CR3_RESERVED | CR3_NO_FLUSH) == 0).then_some(cr3)
+}
+
+/// Does `mov cr3` with `value` keep the new PCID's translations?
+pub fn no_flush(p: &Paging, value: u64) -> bool {
+    p.cr4 & CR4_PCIDE != 0 && value & CR3_NO_FLUSH != 0
+}
+
+/// The guest's current PCID: CR3's low 12 bits while CR4.PCIDE is set,
+/// 0 otherwise.
+pub fn pcid(p: &Paging) -> u16 {
+    if p.cr4 & CR4_PCIDE != 0 {
+        (p.cr3 & 0xfff) as u16
+    } else {
+        0
     }
 }
 
@@ -177,7 +197,7 @@ pub fn key(p: &Paging) -> u64 {
     if p.cr0 & CR0_PG == 0 {
         return 0;
     }
-    let cr4 = CR4_PAE | CR4_PSE | CR4_PGE | CR4_SMEP | CR4_SMAP | CR4_LA57;
+    let cr4 = CR4_PAE | CR4_PSE | CR4_PGE | CR4_PCIDE | CR4_SMEP | CR4_SMAP | CR4_LA57;
     CR0_PG | (p.cr0 & CR0_WP) | (p.cr4 & cr4) | (p.efer & (EFER_LMA | EFER_NXE))
 }
 
@@ -255,8 +275,25 @@ mod tests {
             cr4: CR4_PCIDE,
             ..REAL
         };
-        assert_eq!(cr3_write(&p, (1 << 63) | 0x1005), 0x1005);
-        assert_eq!(cr3_write(&REAL, (1 << 63) | 0x1005), (1 << 63) | 0x1005);
+        assert_eq!(cr3_write(&p, (1 << 63) | 0x1005), Some(0x1005));
+        assert_eq!(cr3_write(&REAL, (1 << 63) | 0x1005), None);
+        assert_eq!(cr3_write(&p, (1 << 52) | 0x1005), None);
+        assert_eq!(
+            cr3_write(&REAL, 0xf_ffff_ffff_f018),
+            Some(0xf_ffff_ffff_f018)
+        );
+        assert!(no_flush(&p, (1 << 63) | 0x1005));
+        assert!(!no_flush(&p, 0x1005));
+        assert!(!no_flush(&REAL, (1 << 63) | 0x1005));
+        let p = Paging { cr3: 0x1005, ..p };
+        assert_eq!(pcid(&p), 5);
+        assert_eq!(
+            pcid(&Paging {
+                cr3: 0x1005,
+                ..REAL
+            }),
+            0
+        );
         assert_eq!(lmsw(0x11, 0xe), 0x1f);
         assert_eq!(lmsw(0x10, 0x1), 0x11);
         assert_eq!(lmsw(0x1f, 0), 0x11);

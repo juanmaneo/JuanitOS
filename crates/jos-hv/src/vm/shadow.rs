@@ -18,7 +18,7 @@ use jos_hv::cpuid::guest_view;
 use jos_hv::layout::GIB;
 use jos_hv::mmio::Mode;
 use jos_hv::shadow::insn::{self, Op, Seg};
-use jos_hv::shadow::{regs, Fault, Flush, GuestRam, Shadow, Tables, PF_RESERVED};
+use jos_hv::shadow::{self, regs, Fault, Flush, GuestRam, Shadow, Tables, PF_RESERVED};
 use jos_hv::walk::{self, Paging};
 use uefi::CStr16;
 
@@ -195,7 +195,7 @@ impl Mmu {
                 "shadow paging: no frame below 4 GiB for the PAE root",
             ));
         }
-        let leaf1 = guest_view(1, 0, cpu::cpuid(1, 0), false);
+        let leaf1 = shadow::cpuid(1, guest_view(1, 0, cpu::cpuid(1, 0), false), true);
         let leaf7 = guest_view(7, 0, cpu::cpuid(7, 0), false);
         Ok(Mmu {
             pool,
@@ -252,7 +252,7 @@ impl Mmu {
         let t = &mut self.pool;
         let flush = match cr {
             0 => self.shadow.write_cr0(t, value),
-            3 => Some(self.shadow.write_cr3(t, value)),
+            3 => self.shadow.write_cr3(t, value),
             4 => self.shadow.write_cr4(t, value, self.cr4_supported),
             _ => return Err(alloc::format!("mov to cr{cr} with shadow paging")),
         };
@@ -388,7 +388,8 @@ impl Mmu {
         alloc::format!(
             "shadow paging: guest cr0={:#x} cr3={:#x} cr4={:#x} efer={:#x}; \
              {} fills, {} faults reflected, {} device accesses, {} invlpg, \
-             {} resets, {} sweeps, {} pool exhaustions, {} of {} tables (peak {})",
+             {} resets, {} sweeps, {} PCID switches ({} kept tables), \
+             {} pool exhaustions, {} of {} tables (peak {})",
             g.cr0,
             g.cr3,
             g.cr4,
@@ -399,6 +400,8 @@ impl Mmu {
             s.invlpgs,
             s.resets,
             s.sweeps,
+            s.switches,
+            s.hits,
             s.exhausted,
             s.tables,
             self.pool.free.len() as u64 + s.tables,

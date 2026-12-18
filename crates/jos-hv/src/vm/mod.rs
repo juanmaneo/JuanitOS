@@ -187,6 +187,10 @@ pub trait Vcpu {
     fn set_interrupt_window_exit(&mut self, on: bool) -> Result<(), String>;
     /// Has the guest set CR4.OSXSAVE? (CPUID reports it.)
     fn osxsave(&self) -> bool;
+    /// Is the guest on shadow page tables? (CPUID then reports PCIDs.)
+    fn shadow_paging(&self) -> bool {
+        false
+    }
     /// The guest's state, for the log.
     fn describe(&self) -> Vec<String>;
 }
@@ -528,10 +532,12 @@ pub fn run_guest(
         let step = match exit.kind {
             ExitKind::Cpuid => {
                 let osxsave = vcpu.osxsave();
+                let shadow = vcpu.shadow_paging();
                 let regs = vcpu.regs();
                 let leaf = regs.rax as u32;
                 let sub = regs.rcx as u32;
                 let g: Regs = guest_view(leaf, sub, cpu::cpuid(leaf, sub), osxsave);
+                let g = jos_hv::shadow::cpuid(leaf, g, shadow);
                 regs.rax = u64::from(g.eax);
                 regs.rbx = u64::from(g.ebx);
                 regs.rcx = u64::from(g.ecx);

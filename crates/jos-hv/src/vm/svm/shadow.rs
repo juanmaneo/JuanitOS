@@ -15,14 +15,15 @@
 use alloc::string::String;
 
 use jos_hv::mmio::Mode;
-use jos_hv::shadow::insn::Seg;
-use jos_hv::shadow::{reflect, Flush, Reflect, VECTOR_DF, VECTOR_PF};
+use jos_hv::shadow::insn::{Op, Seg};
+use jos_hv::shadow::regs;
+use jos_hv::shadow::{reflect, Flush, Reflect, VECTOR_DF, VECTOR_GP, VECTOR_PF};
 
 use super::vmcb::*;
 use super::SvmVcpu;
 use crate::mem::PhysMemory;
 use crate::vm::shadow::{CpuView, Emulated, Mmu, PageFault};
-use crate::vm::{ExitKind, GuestMemory, Vcpu, GP};
+use crate::vm::{ExitKind, GuestMemory, Vcpu};
 
 // Control area.
 const INTERCEPT_CR: u64 = 0x000;
@@ -49,6 +50,7 @@ const EXIT_CR4_READ: u64 = 0x04;
 const EXIT_CR0_WRITE: u64 = 0x10;
 const EXIT_CR3_WRITE: u64 = 0x13;
 const EXIT_CR4_WRITE: u64 = 0x14;
+const EXIT_GP: u64 = 0x40 + VECTOR_GP as u64;
 const EXIT_PF: u64 = 0x40 + VECTOR_PF as u64;
 const EXIT_INVLPG: u64 = 0x79;
 const EXIT_TASK_SWITCH: u64 = 0x7d;
@@ -66,6 +68,7 @@ pub fn intercepted(code: u64) -> bool {
             | EXIT_CR0_WRITE
             | EXIT_CR3_WRITE
             | EXIT_CR4_WRITE
+            | EXIT_GP
             | EXIT_PF
             | EXIT_INVLPG
             | EXIT_TASK_SWITCH
@@ -111,7 +114,11 @@ impl SvmVcpu {
         // fields.
         unsafe {
             write::<u32>(self.vmcb, INTERCEPT_CR, CR_INTERCEPTS);
-            write::<u32>(self.vmcb, INTERCEPT_EXCEPTIONS, 1 << VECTOR_PF);
+            write::<u32>(
+                self.vmcb,
+                INTERCEPT_EXCEPTIONS,
+                (1 << VECTOR_PF) | (1 << VECTOR_GP),
+            );
             let misc1 = read::<u32>(self.vmcb, INTERCEPT_MISC1);
             write::<u32>(
                 self.vmcb,
@@ -174,6 +181,7 @@ impl SvmVcpu {
     pub(super) fn shadow_exit(&mut self, code: u64) -> ExitKind {
         let result = match code {
             EXIT_PF => self.page_fault(),
+            EXIT_GP => self.general_protection(),
             EXIT_TASK_SWITCH => Err(String::from(
                 "hardware task switch (not emulated with shadow paging)",
             )),
@@ -202,9 +210,59 @@ impl SvmVcpu {
         self.sync_paging();
         match done {
             Emulated::Next(len) => self.advance(len)?,
-            Emulated::GeneralProtection => self.inject_exception(GP, Some(0))?,
+            Emulated::GeneralProtection => return Ok(self.deliver(VECTOR_GP, 0, None)),
         }
         Ok(ExitKind::Internal)
+    }
+
+    /// Deliver exception `vector` with `error` (and `cr2`, for a page
+    /// fault) in place of the event the guest's CPU was delivering, if
+    /// any, which `run` queued again: on hardware it would have become a
+    /// double fault, a shutdown, or been lost.
+    fn deliver(&mut self, vector: u8, error: u32, cr2: Option<u64>) -> ExitKind {
+        let interrupted = self.field(EXITINTINFO);
+        let exception = (interrupted & EVENT_VALID != 0
+            && interrupted & EVENT_TYPE_MASK == EVENT_TYPE_EXCEPTION)
+            .then_some(interrupted as u8);
+        let (vector, error) = match reflect(vector, exception) {
+            Reflect::Deliver => (vector, error),
+            Reflect::DoubleFault => (VECTOR_DF, 0),
+            Reflect::Shutdown => return ExitKind::TripleFault,
+        };
+        if let Some(cr2) = cr2 {
+            self.set_field(CR2, cr2);
+        }
+        // Real mode pushes no error code.
+        let error = if self.field(CR0) & jos_hv::msr::CR0_PE != 0 {
+            EVENT_ERROR_VALID | (u64::from(error) << 32)
+        } else {
+            0
+        };
+        self.set_field(
+            EVENTINJ,
+            u64::from(vector) | EVENT_TYPE_EXCEPTION | EVENT_VALID | error,
+        );
+        ExitKind::Internal
+    }
+
+    /// A #GP. The CPU runs with CR4.PCIDE clear, where CR3 bit 63 is
+    /// reserved, and checks that before the CR3-write intercept: a guest
+    /// with PCIDs loading CR3 without a flush lands here, and the load is
+    /// emulated. Any other #GP is the guest's.
+    fn general_protection(&mut self) -> Result<ExitKind, String> {
+        let delivering = self.field(EXITINTINFO) & EVENT_VALID != 0;
+        let code = self.code_location();
+        let cr3_load = self.shadow.as_ref().is_some_and(|s| {
+            s.mmu.guest().cr4 & regs::CR4_PCIDE != 0
+                && matches!(
+                    s.mmu.fetch(code).map(|i| i.op),
+                    Ok(Op::MovToCr { cr: 3, .. })
+                )
+        });
+        if cr3_load && !delivering {
+            return self.emulate();
+        }
+        Ok(self.deliver(VECTOR_GP, self.exit_info1 as u32, None))
     }
 
     /// A page fault: fill the shadow tables, or hand it to the guest.
@@ -225,26 +283,7 @@ impl SvmVcpu {
             PageFault::Mmio { gpa } => Err(alloc::format!(
                 "device memory at {gpa:#x} touched while delivering event {interrupted:#x}"
             )),
-            PageFault::Reflect { error } => {
-                let exception = (delivering
-                    && interrupted & EVENT_TYPE_MASK == EVENT_TYPE_EXCEPTION)
-                    .then_some(interrupted as u8);
-                let (vector, error) = match reflect(exception) {
-                    Reflect::PageFault => (VECTOR_PF, error),
-                    Reflect::DoubleFault => (VECTOR_DF, 0),
-                    Reflect::Shutdown => return Ok(ExitKind::TripleFault),
-                };
-                self.set_field(CR2, va);
-                self.set_field(
-                    EVENTINJ,
-                    u64::from(vector)
-                        | EVENT_TYPE_EXCEPTION
-                        | EVENT_VALID
-                        | EVENT_ERROR_VALID
-                        | (u64::from(error) << 32),
-                );
-                Ok(ExitKind::Internal)
-            }
+            PageFault::Reflect { error } => Ok(self.deliver(VECTOR_PF, error, Some(va))),
         }
     }
 }

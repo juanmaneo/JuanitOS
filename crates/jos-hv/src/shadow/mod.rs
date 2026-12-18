@@ -34,18 +34,26 @@
 //!   writable, supervisor-only shadow entry instead, as KVM does);
 //! - **TLB semantics**: the shadow tables are a TLB. Nothing is
 //!   invalidated when the guest edits its tables, only when it says so:
-//!   a CR3 load drops every translation that is not global, INVLPG drops
-//!   the page (both halves of a 4 MiB page, all of a 1 GiB one), and a
-//!   change of paging mode, WP, NXE, PSE, PGE, SMEP or SMAP drops
-//!   everything. A translation the guest adds or upgrades without a
-//!   flush simply faults in.
+//!   a CR3 load drops every translation of the new PCID that is not
+//!   global (unless CR3 bit 63 asks not to), INVLPG drops the page (both
+//!   halves of a 4 MiB page, all of a 1 GiB one), and a change of paging
+//!   mode, WP, NXE, PSE, PGE, PCIDE, SMEP or SMAP drops everything. A
+//!   translation the guest adds or upgrades without a flush simply
+//!   faults in.
+//!
+//! The TLB is tagged with PCIDs, whatever the CPU has: each of the last
+//! [`CONTEXTS`] PCIDs the guest ran with keeps four-level shadow tables
+//! of its own, and a CR3 load that switches PCID switches tables instead
+//! of dropping them. Guests that use PCIDs (Linux, FreeBSD) track which
+//! PCIDs went stale themselves, so switching address spaces costs no
+//! refill; [`cpuid`] advertises them to every shadow-paged guest.
 //!
 //! Each operation returns the hardware TLB flush it needs ([`Flush`]).
 //! The tables come from a fixed pool ([`Tables`]); when it runs dry,
 //! everything is dropped and filling starts over.
 //!
 //! [`regs`] has the guest-visible control-register rules and the values
-//! the values the CPU runs with; [`insn`] decodes the intercepted instructions on
+//! the CPU runs with; [`insn`] decodes the intercepted instructions on
 //! CPUs that do not describe them; [`vm86`] runs real mode on VT-x without
 //! unrestricted guest.
 
@@ -54,7 +62,10 @@ pub mod insn;
 pub mod regs;
 pub mod vm86;
 
+use core::cmp::Reverse;
+
 use self::guest::{Miss, Size, Walk};
+use crate::cpuid::Regs;
 use crate::msr::{CR0_PG, CR4_PAE, EFER_LMA, EFER_NXE};
 use crate::walk::{GuestPhys, Paging};
 
@@ -78,6 +89,27 @@ const ADDR: u64 = 0x000f_ffff_ffff_f000;
 const TABLE: u64 = P | RW | US;
 const PAGE_2M: u64 = 0x20_0000;
 const ENTRIES: usize = 512;
+/// PCIDs with shadow tables of their own: the current one and the most
+/// recent others. Linux uses at most 12 (6 address spaces, twice with
+/// page-table isolation).
+pub const CONTEXTS: usize = 16;
+/// CPUID leaf 1 ecx: PCIDs.
+const LEAF1_ECX_PCID: u32 = 1 << 17;
+
+/// What CPUID `leaf` tells a guest, given what it tells without shadow
+/// paging (`regs`) and whether the guest is on shadow tables: PCIDs
+/// then exist, on any CPU, since they tag shadow tables and never reach
+/// the CPU.
+pub fn cpuid(leaf: u32, regs: Regs, shadow: bool) -> Regs {
+    if leaf == 1 && shadow {
+        Regs {
+            ecx: regs.ecx | LEAF1_ECX_PCID,
+            ..regs
+        }
+    } else {
+        regs
+    }
+}
 
 /// Page-fault error code bits.
 pub const PF_PRESENT: u32 = 1;
@@ -151,6 +183,9 @@ pub struct Stats {
     pub resets: u64,
     /// CR3 loads that kept the global translations.
     pub sweeps: u64,
+    /// CR3 loads that changed PCID, and those that found its tables.
+    pub switches: u64,
+    pub hits: u64,
     pub invlpgs: u64,
     /// The pool ran dry.
     pub exhausted: u64,
@@ -168,9 +203,28 @@ pub struct Shadow {
     /// The PAE root: four entries, each to one of `pds`.
     pdpt: u64,
     pds: [u64; 4],
-    /// The four-level root.
+    /// The four-level root, of PCID `pcid`.
     pml4: u64,
+    pcid: u16,
+    /// Whether the current tables may hold translations that are not
+    /// global (a CR3 load has something to drop).
+    local: bool,
+    /// The four-level tables of other PCIDs.
+    others: [Context; CONTEXTS - 1],
+    /// Counts PCID switches, to find the least recently used context.
+    clock: u64,
     stats: Stats,
+}
+
+/// The shadow tables of a PCID the guest is not running with.
+#[derive(Debug, Clone, Copy, Default)]
+struct Context {
+    root: u64,
+    /// `None`: the tables are empty and belong to no PCID.
+    pcid: Option<u16>,
+    /// When the guest left the PCID.
+    stamp: u64,
+    local: bool,
 }
 
 /// What a fault asked for.
@@ -184,8 +238,9 @@ struct Access {
 impl Shadow {
     /// Shadow tables for guest memory of `ram_size` bytes (a multiple of
     /// 2 MiB) at host-physical `host_base` (2 MiB-aligned), the guest
-    /// starting with `guest`. The roots come from `t` and stay; the PAE
-    /// root must be below 4 GiB, which is the caller's to check.
+    /// starting with `guest`. The roots (5 + [`CONTEXTS`] pages) come
+    /// from `t` and stay; the PAE root, the first, must be below 4 GiB,
+    /// which is the caller's to check.
     pub fn new(
         t: &mut dyn Tables,
         host_base: u64,
@@ -200,6 +255,10 @@ impl Shadow {
         let pdpt = page()?;
         let pds = [page()?, page()?, page()?, page()?];
         let pml4 = page()?;
+        let mut others = [Context::default(); CONTEXTS - 1];
+        for c in &mut others {
+            c.root = page()?;
+        }
         for (i, pd) in pds.iter().enumerate() {
             // PAE root entries have only P: no rights, no accessed bit.
             t.write(pdpt, i, pd | P);
@@ -211,6 +270,10 @@ impl Shadow {
             pdpt,
             pds,
             pml4,
+            pcid: regs::pcid(&guest),
+            local: false,
+            others,
+            clock: 0,
             stats: Stats::default(),
         })
     }
@@ -298,20 +361,67 @@ impl Shadow {
         Some(self.set(t, Paging { efer, ..self.guest }))
     }
 
-    /// `mov cr3`: a new address space. Translations of global pages
-    /// survive while the guest has CR4.PGE set.
-    pub fn write_cr3(&mut self, t: &mut dyn Tables, value: u64) -> Flush {
-        self.guest.cr3 = regs::cr3_write(&self.guest, value);
+    /// `mov cr3`: a new address space. The tables of the new PCID are
+    /// kept if they exist, and lose their translations that are not
+    /// global unless the guest asked to keep them (global ones survive
+    /// while it has CR4.PGE set).
+    /// `None` is a #GP.
+    pub fn write_cr3(&mut self, t: &mut dyn Tables, value: u64) -> Option<Flush> {
+        let keep = regs::no_flush(&self.guest, value);
+        self.guest.cr3 = regs::cr3_write(&self.guest, value)?;
         if !self.paging() {
-            return Flush::None;
+            return Some(Flush::None);
         }
-        if self.guest.cr4 & regs::CR4_PGE != 0 {
-            self.stats.sweeps += 1;
-            self.sweep(t);
+        let mut flush = Flush::None;
+        let pcid = regs::pcid(&self.guest);
+        if pcid != self.pcid {
+            self.switch(t, pcid);
+            flush = Flush::All;
+        }
+        if !keep && self.local {
+            if self.guest.cr4 & regs::CR4_PGE != 0 {
+                self.stats.sweeps += 1;
+                self.sweep(t);
+            } else {
+                self.clear(t);
+            }
+            self.local = false;
+            flush = Flush::All;
+        }
+        Some(flush)
+    }
+
+    /// Make `pcid`'s tables the current ones: its own if it has some,
+    /// else the least recently used context's, emptied.
+    fn switch(&mut self, t: &mut dyn Tables, pcid: u16) {
+        self.clock += 1;
+        self.stats.switches += 1;
+        let target = self
+            .others
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, c)| (c.pcid == Some(pcid), Reverse(c.stamp)))
+            .map_or(0, |(i, _)| i);
+        let mut next = Context {
+            root: self.pml4,
+            pcid: Some(self.pcid),
+            stamp: self.clock,
+            local: self.local,
+        };
+        for (i, c) in self.others.iter_mut().enumerate() {
+            if i == target {
+                core::mem::swap(c, &mut next);
+            }
+        }
+        self.pml4 = next.root;
+        self.pcid = pcid;
+        self.local = next.local;
+        if next.pcid == Some(pcid) {
+            self.stats.hits += 1;
         } else {
-            self.reset(t);
+            self.clear_root(t, next.root);
+            self.local = false;
         }
-        Flush::All
     }
 
     /// Drop every translation, global ones included.
@@ -327,23 +437,38 @@ impl Shadow {
         }
         self.stats.invlpgs += 1;
         let va = self.linear(va);
-        let pd = if self.long_mode() {
-            let Some(pdpt) = present(t.read(self.pml4, index(va, 39))) else {
-                return Flush::Page(va);
-            };
-            let pdpte = t.read(pdpt, index(va, 30));
-            let Some(pd) = present(pdpte) else {
-                return Flush::Page(va);
-            };
-            if pdpte & FROM_1G != 0 {
-                self.free_table(t, pd, 2);
-                t.write(pdpt, index(va, 30), 0);
-                return Flush::All;
-            }
-            pd
-        } else {
-            self.pae_pd(va)
+        if !self.long_mode() {
+            return Self::drop_from_pd(t, self.pae_pd(va), va);
+        }
+        // The page's global translations go for every PCID, and its other
+        // ones may (only the current tables are in the CPU's TLB).
+        for c in self.others {
+            self.drop_from_root(t, c.root, va);
+        }
+        self.drop_from_root(t, self.pml4, va)
+    }
+
+    /// Drop the translations of the page holding `va` from the
+    /// four-level tables at `root`.
+    fn drop_from_root(&mut self, t: &mut dyn Tables, root: u64, va: u64) -> Flush {
+        let Some(pdpt) = present(t.read(root, index(va, 39))) else {
+            return Flush::Page(va);
         };
+        let pdpte = t.read(pdpt, index(va, 30));
+        let Some(pd) = present(pdpte) else {
+            return Flush::Page(va);
+        };
+        if pdpte & FROM_1G != 0 {
+            self.free_table(t, pd, 2);
+            t.write(pdpt, index(va, 30), 0);
+            return Flush::All;
+        }
+        Self::drop_from_pd(t, pd, va)
+    }
+
+    /// Drop the translations of the page holding `va` from the page
+    /// directory `pd` and the page table under it.
+    fn drop_from_pd(t: &mut dyn Tables, pd: u64, va: u64) -> Flush {
         let i = index(va, 21);
         let mut flush = Flush::Page(va);
         // The other half of a 4 MiB page.
@@ -516,6 +641,7 @@ impl Shadow {
         large: bool,
         g1: bool,
     ) -> Option<Flush> {
+        self.local |= leaf & G == 0;
         let pd = if self.long_mode() {
             let pdpt = self.descend(t, self.pml4, index(va, 39), 0)?;
             self.descend(t, pdpt, index(va, 30), if g1 { FROM_1G } else { 0 })?
@@ -609,15 +735,24 @@ impl Shadow {
         self.stats.tables = self.stats.tables.saturating_sub(1);
     }
 
-    /// Drop every translation, keeping the roots.
+    /// Drop every translation of every PCID, keeping the roots.
     fn reset(&mut self, t: &mut dyn Tables) {
-        self.stats.resets += 1;
-        for i in 0..ENTRIES {
-            if let Some(pdpt) = present(t.read(self.pml4, i)) {
-                self.free_table(t, pdpt, 3);
-                t.write(self.pml4, i, 0);
-            }
+        for c in &mut self.others {
+            c.pcid = None;
+            c.local = false;
         }
+        for c in self.others {
+            self.clear_root(t, c.root);
+        }
+        self.clear(t);
+        self.pcid = regs::pcid(&self.guest);
+    }
+
+    /// Drop every translation of the current tables.
+    fn clear(&mut self, t: &mut dyn Tables) {
+        self.stats.resets += 1;
+        self.local = false;
+        self.clear_root(t, self.pml4);
         for pd in self.pds {
             for i in 0..ENTRIES {
                 let e = t.read(pd, i);
@@ -627,6 +762,16 @@ impl Shadow {
                     }
                     t.write(pd, i, 0);
                 }
+            }
+        }
+    }
+
+    /// Empty the four-level tables at `root`.
+    fn clear_root(&mut self, t: &mut dyn Tables, root: u64) {
+        for i in 0..ENTRIES {
+            if let Some(pdpt) = present(t.read(root, i)) {
+                self.free_table(t, pdpt, 3);
+                t.write(root, i, 0);
             }
         }
     }
@@ -673,28 +818,38 @@ impl Shadow {
     }
 }
 
-/// What a page fault the guest's tables explain becomes, given the
+/// What an exception handed back to the guest becomes, given the
 /// exception whose delivery it interrupted (SDM vol. 3 table 6-5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reflect {
-    PageFault,
-    /// A page fault while delivering a page fault.
+    /// The exception itself.
+    Deliver,
+    /// A page fault or contributory exception while delivering a page
+    /// fault, a contributory one while delivering a contributory one.
     DoubleFault,
     /// Any fault while delivering a double fault.
     Shutdown,
 }
 
 pub const VECTOR_DF: u8 = 8;
+pub const VECTOR_GP: u8 = 13;
 pub const VECTOR_PF: u8 = 14;
 
-/// How to deliver a reflected page fault that interrupted the delivery
-/// of exception `interrupted` (`None`: no exception, or an interrupt,
-/// which the page fault simply replaces, as on hardware).
-pub fn reflect(interrupted: Option<u8>) -> Reflect {
+/// #DE, #TS, #NP, #SS and #GP.
+fn contributory(vector: u8) -> bool {
+    matches!(vector, 0 | 10..=13)
+}
+
+/// How to deliver exception `vector` (a page fault or a contributory
+/// one) that interrupted the delivery of exception `interrupted`
+/// (`None`: no exception, or an interrupt, which the new exception
+/// simply replaces, as on hardware).
+pub fn reflect(vector: u8, interrupted: Option<u8>) -> Reflect {
     match interrupted {
-        Some(VECTOR_PF) => Reflect::DoubleFault,
         Some(VECTOR_DF) => Reflect::Shutdown,
-        _ => Reflect::PageFault,
+        Some(VECTOR_PF) => Reflect::DoubleFault,
+        Some(first) if contributory(first) && contributory(vector) => Reflect::DoubleFault,
+        _ => Reflect::Deliver,
     }
 }
 
@@ -731,7 +886,7 @@ fn set_accessed_dirty(mem: &mut dyn GuestRam, walk: &Walk, write: bool) {
 mod tests {
     use super::guest::tests::{Ram, LEGACY, LONG, PAE};
     use super::guest::{ACCESSED, DIRTY, GLOBAL, NO_EXECUTE};
-    use super::regs::{CR0_WP, CR4_PGE, CR4_SMAP, CR4_SMEP};
+    use super::regs::{CR0_WP, CR4_PCIDE, CR4_PGE, CR4_SMAP, CR4_SMEP};
     use super::*;
     use crate::msr::{CR0_PE, EFER_LME};
     use crate::walk::CR4_PSE;
@@ -794,6 +949,8 @@ mod tests {
         }
     }
 
+    /// The pages `Shadow::new` takes.
+    const ROOTS: usize = 5 + CONTEXTS;
     const HOST: u64 = 0x8000_0000;
     const RAM: u64 = 16 << 20;
     const R: u32 = 0;
@@ -834,13 +991,13 @@ mod tests {
 
     #[test]
     fn construction() {
-        assert!(Shadow::new(&mut Pool::new(9), HOST, 0, LONG).is_err());
-        assert!(Shadow::new(&mut Pool::new(9), HOST, RAM + 0x1000, LONG).is_err());
-        assert!(Shadow::new(&mut Pool::new(9), HOST + 0x1000, RAM, LONG).is_err());
-        for limit in 0..6 {
+        assert!(Shadow::new(&mut Pool::new(64), HOST, 0, LONG).is_err());
+        assert!(Shadow::new(&mut Pool::new(64), HOST, RAM + 0x1000, LONG).is_err());
+        assert!(Shadow::new(&mut Pool::new(64), HOST + 0x1000, RAM, LONG).is_err());
+        for limit in 0..ROOTS {
             assert!(Shadow::new(&mut Pool::new(limit), HOST, RAM, LONG).is_err());
         }
-        let mut t = Pool::new(6);
+        let mut t = Pool::new(ROOTS);
         let s = shadow(&mut t, Paging::default());
         assert_eq!(s.root(), s.pdpt);
         assert_eq!(s.pae_root(), s.pdpt);
@@ -848,7 +1005,7 @@ mod tests {
         for (i, pd) in s.pds.iter().enumerate() {
             assert_eq!(t.read(s.pdpt, i), pd | P);
         }
-        let s = shadow(&mut Pool::new(6), LONG);
+        let s = shadow(&mut Pool::new(ROOTS), LONG);
         assert_eq!(s.root(), s.pml4);
         assert_eq!(s.guest(), LONG);
         assert_eq!(s.hw_cr0(), LONG.cr0 | CR0_WP);
@@ -869,15 +1026,19 @@ mod tests {
 
     #[test]
     fn reflected_faults() {
-        assert_eq!(reflect(None), Reflect::PageFault);
-        assert_eq!(reflect(Some(13)), Reflect::PageFault);
-        assert_eq!(reflect(Some(VECTOR_PF)), Reflect::DoubleFault);
-        assert_eq!(reflect(Some(VECTOR_DF)), Reflect::Shutdown);
+        assert_eq!(reflect(VECTOR_PF, None), Reflect::Deliver);
+        assert_eq!(reflect(VECTOR_PF, Some(VECTOR_GP)), Reflect::Deliver);
+        assert_eq!(reflect(VECTOR_PF, Some(VECTOR_PF)), Reflect::DoubleFault);
+        assert_eq!(reflect(VECTOR_PF, Some(VECTOR_DF)), Reflect::Shutdown);
+        assert_eq!(reflect(VECTOR_GP, Some(VECTOR_PF)), Reflect::DoubleFault);
+        assert_eq!(reflect(VECTOR_GP, Some(0)), Reflect::DoubleFault);
+        assert_eq!(reflect(VECTOR_GP, Some(3)), Reflect::Deliver);
+        assert_eq!(reflect(VECTOR_GP, Some(VECTOR_DF)), Reflect::Shutdown);
     }
 
     #[test]
     fn identity_without_paging() {
-        let mut t = Pool::new(16);
+        let mut t = Pool::new(64);
         let mut ram = Ram::new();
         let mut s = shadow(&mut t, Paging::default());
         assert_eq!(
@@ -897,7 +1058,7 @@ mod tests {
             Fault::Mmio { gpa: 0xfee0_0030 }
         );
         assert_eq!(s.invlpg(&mut t, 0x1000), Flush::None);
-        assert_eq!(s.write_cr3(&mut t, 0x5000), Flush::None);
+        assert_eq!(s.write_cr3(&mut t, 0x5000), Some(Flush::None));
         assert_eq!(s.guest().cr3, 0x5000);
         let st = s.stats();
         assert_eq!((st.fills, st.mmio, st.invlpgs), (2, 1, 0));
@@ -905,7 +1066,7 @@ mod tests {
 
     #[test]
     fn into_long_mode() {
-        let mut t = Pool::new(16);
+        let mut t = Pool::new(64);
         let mut ram = long_tables();
         ram.put64(0x4000 + 8 * 5, 0x9000 | 7);
         let start = Paging {
@@ -917,7 +1078,7 @@ mod tests {
         // Paging-related changes while paging is off cost nothing.
         assert_eq!(s.write_cr4(&mut t, CR4_PAE, u64::MAX), Some(Flush::None));
         assert_eq!(s.write_efer(&mut t, EFER_LME | EFER_NXE), Some(Flush::None));
-        assert_eq!(s.write_cr3(&mut t, 0x1000), Flush::None);
+        assert_eq!(s.write_cr3(&mut t, 0x1000), Some(Flush::None));
         assert!(leaf(&s, &t, 0x1000).is_some());
         // Paging on: long mode, everything dropped.
         assert_eq!(s.write_cr0(&mut t, CR0_PE | CR0_PG), Some(Flush::All));
@@ -948,7 +1109,7 @@ mod tests {
 
     #[test]
     fn accessed_and_dirty() {
-        let mut t = Pool::new(16);
+        let mut t = Pool::new(64);
         let mut ram = long_tables();
         ram.put64(0x4000 + 8 * 5, 0x9000 | 7);
         let mut s = shadow(&mut t, LONG);
@@ -981,7 +1142,7 @@ mod tests {
 
     #[test]
     fn rights_are_reflected() {
-        let mut t = Pool::new(16);
+        let mut t = Pool::new(64);
         let mut ram = long_tables();
         let p = Paging {
             cr0: LONG.cr0 | CR0_WP,
@@ -1039,7 +1200,7 @@ mod tests {
 
     #[test]
     fn supervisor_writes_without_wp() {
-        let mut t = Pool::new(16);
+        let mut t = Pool::new(64);
         let mut ram = long_tables();
         ram.put64(0x4000 + 8 * 5, 0x9000 | 5);
         let p = Paging {
@@ -1073,7 +1234,7 @@ mod tests {
             (smep, LONG.efer, 0x7000),
             (smep, EFER_LMA, 0x5000),
         ] {
-            let mut t = Pool::new(16);
+            let mut t = Pool::new(64);
             let p = Paging { cr4, efer, ..LONG };
             let mut s = shadow(&mut t, p);
             s.page_fault(&mut t, &mut ram, va, W, false);
@@ -1083,7 +1244,7 @@ mod tests {
 
     #[test]
     fn large_pages_and_device_memory() {
-        let mut t = Pool::new(16);
+        let mut t = Pool::new(64);
         let mut ram = long_tables();
         // 2 MiB at 0x40_0000 (PD 2) and at 0x8000_0000 (outside RAM).
         ram.put64(0x3000 + 16, 0x60_0000 | 0x87 | GLOBAL);
@@ -1143,7 +1304,7 @@ mod tests {
 
     #[test]
     fn replacing_leaves_and_tables() {
-        let mut t = Pool::new(16);
+        let mut t = Pool::new(64);
         let mut ram = long_tables();
         ram.put64(0x4000, 0x9000 | 7);
         let mut s = shadow(&mut t, LONG);
@@ -1182,7 +1343,7 @@ mod tests {
 
     #[test]
     fn cr3_loads_keep_global_pages() {
-        let mut t = Pool::new(32);
+        let mut t = Pool::new(64);
         let mut ram = long_tables();
         ram.put64(0x4000 + 8, 0x9000 | 7 | GLOBAL);
         ram.put64(0x4000 + 16, 0xa000 | 7);
@@ -1197,7 +1358,7 @@ mod tests {
         // Same tables at PML4 slot 1 (512 GiB up), nothing global.
         s.page_fault(&mut t, &mut ram, 0x80_0000_2000, R, false);
         assert_eq!(s.stats().tables, 6);
-        assert_eq!(s.write_cr3(&mut t, 0x1000), Flush::All);
+        assert_eq!(s.write_cr3(&mut t, 0x1000), Some(Flush::All));
         assert!(leaf(&s, &t, 0x1000).is_some());
         assert!(leaf(&s, &t, 0x2000).is_none());
         assert!(leaf(&s, &t, 0x80_0000_2000).is_none());
@@ -1207,14 +1368,103 @@ mod tests {
         assert_eq!(s.write_cr4(&mut t, CR4_PAE, u64::MAX), Some(Flush::All));
         s.page_fault(&mut t, &mut ram, 0x1000, R, false);
         assert_eq!(leaf(&s, &t, 0x1000).unwrap().0 & G, 0);
-        assert_eq!(s.write_cr3(&mut t, 0x1000), Flush::All);
+        assert_eq!(s.write_cr3(&mut t, 0x1000), Some(Flush::All));
         assert!(leaf(&s, &t, 0x1000).is_none());
         assert_eq!(s.stats().tables, 0);
+        // Nothing left to drop: the next load costs nothing.
+        assert_eq!(s.write_cr3(&mut t, 0x1000), Some(Flush::None));
+        assert_eq!(s.stats().resets, 2);
+    }
+
+    #[test]
+    fn tables_per_pcid() {
+        const KEEP: u64 = 1 << 63;
+        let mut t = Pool::new(1024);
+        let mut ram = long_tables();
+        ram.put64(0x4000 + 8, 0x9000 | 7 | GLOBAL);
+        ram.put64(0x4000 + 16, 0xa000 | 7);
+        let p = Paging {
+            cr4: CR4_PAE | CR4_PGE | CR4_PCIDE,
+            ..LONG
+        };
+        let mut s = shadow(&mut t, p);
+        let in_use = |s: &Shadow, t: &Pool| t.pages.len() == ROOTS + s.stats().tables as usize;
+        s.page_fault(&mut t, &mut ram, 0x1000, R, false);
+        s.page_fault(&mut t, &mut ram, 0x2000, R, false);
+        // PCID 1 starts empty; PCID 0 keeps its tables meanwhile.
+        assert_eq!(s.write_cr3(&mut t, KEEP | 0x1001), Some(Flush::All));
+        assert_eq!(s.guest().cr3, 0x1001);
+        assert!(leaf(&s, &t, 0x1000).is_none());
+        s.page_fault(&mut t, &mut ram, 0x2000, R, false);
+        assert_eq!(s.write_cr3(&mut t, KEEP | 0x1000), Some(Flush::All));
+        assert!(leaf(&s, &t, 0x1000).is_some());
+        assert!(leaf(&s, &t, 0x2000).is_some());
+        assert_eq!((s.stats().switches, s.stats().hits), (2, 1));
+        // The same PCID kept: nothing to do.
+        assert_eq!(s.write_cr3(&mut t, KEEP | 0x1000), Some(Flush::None));
+        // Flushed: the global page stays, then nothing is left to drop.
+        assert_eq!(s.write_cr3(&mut t, 0x1000), Some(Flush::All));
+        assert!(leaf(&s, &t, 0x1000).is_some());
+        assert!(leaf(&s, &t, 0x2000).is_none());
+        assert_eq!(s.write_cr3(&mut t, 0x1000), Some(Flush::None));
+        assert_eq!(s.stats().sweeps, 1);
+        // Back to PCID 1, flushed on the way in.
+        assert_eq!(s.write_cr3(&mut t, 0x1001), Some(Flush::All));
+        assert!(leaf(&s, &t, 0x2000).is_none());
+        assert_eq!((s.stats().sweeps, s.stats().hits), (2, 2));
+        // INVLPG drops the page from every PCID's tables.
+        s.page_fault(&mut t, &mut ram, 0x1000, R, false);
+        assert_eq!(s.write_cr3(&mut t, KEEP | 0x1000), Some(Flush::All));
+        assert!(leaf(&s, &t, 0x1000).is_some());
+        assert_eq!(s.invlpg(&mut t, 0x1000), Flush::Page(0x1000));
+        assert!(leaf(&s, &t, 0x1000).is_none());
+        assert_eq!(s.write_cr3(&mut t, KEEP | 0x1001), Some(Flush::All));
+        assert!(leaf(&s, &t, 0x1000).is_none());
+        assert!(in_use(&s, &t));
+        // Sixteen more PCIDs push 0 and 1 out, least recently used first.
+        for pcid in 2..2 + CONTEXTS as u64 {
+            s.write_cr3(&mut t, KEEP | 0x1000 | pcid);
+            s.page_fault(&mut t, &mut ram, 0x2000, R, false);
+        }
+        let hits = s.stats().hits;
+        s.write_cr3(&mut t, KEEP | 0x1000);
+        assert!(leaf(&s, &t, 0x2000).is_none());
+        s.write_cr3(&mut t, KEEP | 0x1001);
+        assert!(leaf(&s, &t, 0x2000).is_none());
+        assert_eq!(s.stats().hits, hits);
+        // 2 and 3 made room for them; 17 is still there.
+        s.write_cr3(&mut t, KEEP | 0x1011);
+        assert!(leaf(&s, &t, 0x2000).is_some());
+        assert_eq!(s.stats().hits, hits + 1);
+        assert!(in_use(&s, &t));
+        // PCIDs off: every PCID's tables go.
+        assert_eq!(
+            s.write_cr4(&mut t, CR4_PAE | CR4_PGE, u64::MAX),
+            Some(Flush::All)
+        );
+        assert_eq!(s.stats().tables, 0);
+        assert!(in_use(&s, &t));
+        assert_eq!(s.write_cr3(&mut t, 0x1000), Some(Flush::None));
+        assert_eq!(s.stats().switches, 5 + CONTEXTS as u64 + 3);
+        // Bit 63 is reserved again.
+        assert_eq!(s.write_cr3(&mut t, KEEP | 0x1000), None);
+        assert_eq!(s.guest().cr3, 0x1000);
+    }
+
+    #[test]
+    fn pcids_in_cpuid() {
+        let host = Regs {
+            ecx: 1,
+            ..Regs::default()
+        };
+        assert_eq!(cpuid(1, host, true).ecx, 1 | LEAF1_ECX_PCID);
+        assert_eq!(cpuid(1, host, false), host);
+        assert_eq!(cpuid(7, host, true), host);
     }
 
     #[test]
     fn pae_guest() {
-        let mut t = Pool::new(16);
+        let mut t = Pool::new(64);
         let mut ram = Ram::new();
         // 0xc0400123: PDPTE 3, PDE 2, PTE 0; 0xc0600000 a 2 MiB page.
         ram.put64(0x1000 + 24, 0x2000 | 1);
@@ -1242,7 +1492,7 @@ mod tests {
             }
         );
         s.page_fault(&mut t, &mut ram, 0xc060_0000, R, false);
-        assert_eq!(s.write_cr3(&mut t, 0x1000), Flush::All);
+        assert_eq!(s.write_cr3(&mut t, 0x1000), Some(Flush::All));
         assert!(leaf(&s, &t, 0xc040_0000).is_none());
         assert!(leaf(&s, &t, 0xc060_0000).is_some());
         assert_eq!(s.stats().tables, 0);
@@ -1260,7 +1510,7 @@ mod tests {
 
     #[test]
     fn legacy_guest_with_4m_pages() {
-        let mut t = Pool::new(16);
+        let mut t = Pool::new(64);
         let mut ram = Ram::new();
         // 0xc0000000: a 4 MiB page at 0x40_0000; 0x400000: 4 KiB pages.
         ram.put32(0x1000 + 4 * 768, 0x40_0000 | 0x87);
@@ -1308,8 +1558,8 @@ mod tests {
 
     #[test]
     fn running_out_of_tables() {
-        // Roots (6) plus three tables: one 4 KiB translation fits.
-        let mut t = Pool::new(9);
+        // The roots plus three tables: one 4 KiB translation fits.
+        let mut t = Pool::new(ROOTS + 3);
         let mut ram = long_tables();
         ram.put64(0x4000, 0x9000 | 7);
         ram.put64(0x1000 + 8, 0x2000 | 7);
@@ -1338,7 +1588,7 @@ mod tests {
             assert!(leaf(&s, &t, va).is_some());
         }
         // With room for the roots only, nothing fits at all.
-        let mut t = Pool::new(6);
+        let mut t = Pool::new(ROOTS);
         let mut s = shadow(&mut t, LONG);
         assert_eq!(
             s.page_fault(&mut t, &mut ram, 0x0, R, false),
