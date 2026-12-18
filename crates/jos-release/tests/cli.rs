@@ -979,6 +979,52 @@ fn release_steps_need_root() {
 }
 
 #[test]
+fn mac_files_are_laid_out_as_on_the_esp() {
+    let w = Work::new("mac");
+    let (esp, png) = (w.path("esp"), w.path("picker.png"));
+    let names = [
+        ".VolumeIcon.icns",
+        "System/Library/CoreServices/.disk_label",
+        "System/Library/CoreServices/.disk_label_2x",
+        "System/Library/CoreServices/.disk_label.contentDetails",
+        "System/Library/CoreServices/SystemVersion.plist",
+    ];
+    let out = w.ok(&["mac-files", "--out", &esp, "--preview", &png]);
+    for name in names {
+        assert!(out.contains(name), "{name}: {out}");
+    }
+    assert!(out.contains("picker.png"), "{out}");
+    assert!(!w.0.join("esp").exists(), "a dry run writes nothing");
+
+    let work = w.path("");
+    let mac = |args: &[&str]| {
+        real(
+            &repo_root(),
+            &[&["--work", &work, "mac-files"], args].concat(),
+        )
+    };
+    let (ok, out) = mac(&["--out", &esp, "--preview", &png]);
+    assert!(ok, "{out}");
+    for name in names {
+        assert!(w.0.join("esp").join(name).is_file(), "{name}");
+    }
+    let label = std::fs::read(w.0.join("esp").join(names[3])).unwrap();
+    assert_eq!(label, b"JuanitOS");
+    let preview = std::fs::read(w.0.join("picker.png")).unwrap();
+    assert!(preview.starts_with(b"\x89PNG"));
+    let (ok, out) = mac(&["--out", &esp]);
+    assert!(ok, "{out}");
+
+    // Nowhere to write the files, or the picture.
+    w.dangling("bad/.VolumeIcon.icns");
+    let (ok, _) = mac(&["--out", &w.path("bad")]);
+    assert!(!ok);
+    w.dangling("bad.png");
+    let (ok, _) = mac(&["--out", &esp, "--preview", &w.path("bad.png")]);
+    assert!(!ok);
+}
+
+#[test]
 fn bad_arguments_are_rejected() {
     let w = Work::new("bad");
     let (ok, _) = w.run(&["no-such-step"]);

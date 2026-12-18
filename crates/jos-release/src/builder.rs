@@ -18,6 +18,7 @@ use juanitos_core::release::{parse_freebsd_manifest, sha256_file, DistManifest, 
 use juanitos_core::sys::Runner;
 use juanitos_core::template::{self, Recipe, TemplateInstaller};
 
+use crate::mac;
 use crate::profile::{Profile, Tarball};
 use crate::ventoy;
 
@@ -577,6 +578,13 @@ impl<'a> Builder<'a> {
             )?;
         }
         self.install_splash()?;
+        mac::install(
+            &self.fs,
+            &root,
+            false,
+            &self.profile.version,
+            &self.profile.freebsd_version,
+        )?;
         if let Err(e) = self.bootwatch_module() {
             println!(
                 "   warning: jos_bootwatch.ko not built ({e:#}); a quiet boot that \
@@ -3030,6 +3038,10 @@ mod tests {
             .rootfs()
             .join(dom0::VENTOY_CHAIN_OBJ.trim_start_matches('/'));
         assert_eq!(std::fs::read(kept).unwrap(), b"obj");
+        // The Mac Startup Manager's artwork, for the ISO and the installer.
+        for (src, _) in dom0::MAC_FILES {
+            assert!(b.rootfs().join(&src[1..]).is_file(), "{src}");
+        }
         let passed = obstacles(&b.rootfs(), &|| {}, &|| b.install_juanitos());
         // Only the boot watch is best effort.
         assert_eq!(

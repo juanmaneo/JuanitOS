@@ -8,6 +8,7 @@ mod builder;
 mod compare;
 mod console;
 mod disk;
+mod mac;
 mod oci;
 mod profile;
 mod qemu;
@@ -96,6 +97,20 @@ enum Cmd {
     /// then check that a signed jos-boot.efi starts and chain-loads a
     /// signed loader, and that unsigned images are refused.
     SecurebootTest(SecurebootArgs),
+    /// Write what an Intel Mac's Startup Manager shows for JuanitOS (the
+    /// volume icon, the label images and text, the version) as the ESP
+    /// carries them. See docs/mac.md.
+    MacFiles(MacFilesArgs),
+}
+
+#[derive(clap::Args, Debug, Clone)]
+struct MacFilesArgs {
+    /// Directory standing for the ESP's root.
+    #[arg(long)]
+    out: PathBuf,
+    /// Also write a PNG mock-up of the picker's entry here.
+    #[arg(long)]
+    preview: Option<PathBuf>,
 }
 
 #[derive(clap::Args, Debug, Clone)]
@@ -472,6 +487,20 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 vars,
             };
             secureboot::run(&test, runner, cli.dry_run)
+        }
+        Cmd::MacFiles(a) => {
+            let fs = FsOps::new(cli.dry_run);
+            mac::install(
+                &fs,
+                &a.out,
+                true,
+                &profile.version,
+                &profile.freebsd_version,
+            )?;
+            if let Some(png) = a.preview {
+                fs.write_bytes(&png, &mac::png(&mac::preview()))?;
+            }
+            Ok(())
         }
         Cmd::Compare(a) => {
             let report = compare::compare_tarballs(
