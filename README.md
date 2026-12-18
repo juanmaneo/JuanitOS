@@ -10,7 +10,7 @@ A FreeBSD distribution with bhyve, aiming to be like QubesOS for FreeBSD. Inspir
 - **Network through a firewall**: `sys-net` owns the network card, `sys-firewall` is a small Rust unikernel.
 - **Graphical boot, installer and login**, with the COSMIC desktop.
 - **GPU for CUDA**: a Linux `gpu` qube gets the NVIDIA card.
-- **Written in Rust.**
+- **Written in Rust**, down to a [hypervisor kernel](docs/hypervisor.md) that boots from UEFI and runs guests on its own (preview).
 
 ## Screenshots
 
@@ -22,6 +22,8 @@ A FreeBSD distribution with bhyve, aiming to be like QubesOS for FreeBSD. Inspir
 | Choose the disk, or install next to other systems | First-boot wizard: choose the app qubes |
 | ![Login](docs/images/greeter-1-login.png) | ![Desktop](docs/images/cosmic-vmsvga.png) |
 | Login screen | COSMIC desktop |
+| ![Hypervisor](docs/images/hypervisor.png) | |
+| `jos-hv`: the Rust hypervisor kernel running its first guest | |
 
 ## Install
 
@@ -67,6 +69,7 @@ jos console dev                                    # or open a shell in it
 - [Inter-qube](docs/inter-qube.md): sharing files, running commands, the policy
 - [GPU passthrough](docs/gpu-passthrough.md): NVIDIA and CUDA in a Linux qube
 - [Firewall](docs/unikernel-firewall.md): the Rust unikernel `sys-firewall`
+- [Hypervisor](docs/hypervisor.md): `jos-hv`, the Rust hypervisor kernel (preview)
 - [Boot](docs/boot-splash.md): the graphical boot and its fallbacks
 - [Relibc and COSMIC](docs/relibc-cosmic.md): the desktop and the libc
 - [Security](docs/security.md): what we borrow and what we changed
