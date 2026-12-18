@@ -10,7 +10,8 @@
 //! Builds use AddressSanitizer (`-s address`): it supplies the sanitizer
 //! runtime libFuzzer expects and also checks the dependencies, while the
 //! release profile of the fuzz crate keeps overflow checks and debug
-//! assertions on.
+//! assertions on. Leak checking is off because it needs ptrace, which
+//! seccomp often blocks; these short-lived targets are not leak tests.
 
 use std::path::Path;
 use std::process::Command;
@@ -144,6 +145,9 @@ pub fn run(root: &Path, options: &Options) -> anyhow::Result<()> {
         let st = Command::new("cargo")
             .current_dir(&dir)
             .args(&args)
+            // LeakSanitizer needs ptrace, unavailable under some seccomp
+            // policies. AddressSanitizer's memory checks stay enabled.
+            .env("ASAN_OPTIONS", "detect_leaks=0")
             .status()
             .context("running cargo fuzz")?;
         if !st.success() {

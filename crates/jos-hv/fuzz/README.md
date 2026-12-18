@@ -35,7 +35,9 @@ cargo-fuzz needs nightly rustc, so the runs use the nightly pinned in
 `xtask/src/fuzz.rs`, which `cargo xtask fuzz` installs if it is missing.
 Everything else (fmt, clippy, audit) uses the repository's toolchain.
 Builds use AddressSanitizer (`-s address`), and the release profile keeps
-overflow checks and debug assertions on. Each target starts from the small
+overflow checks and debug assertions on. Leak checking is disabled because
+it needs ptrace, which seccomp often blocks; these are not leak tests.
+Each target starts from the small
 accepted input committed as `corpus/<target>/seed`; everything else the
 fuzzer adds to that directory stays local.
 
