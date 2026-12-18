@@ -19,6 +19,8 @@
 //! cannot take it yet, an exit is asked for when it can), and the host
 //! timer is armed for the platform's next event so the guest comes back
 //! in time for it. A `hlt` with interrupts enabled sleeps until then.
+//! The virtio devices do their queues' work in guest memory before
+//! every entry and while the guest sleeps.
 
 pub mod guest;
 pub mod svm;
@@ -34,6 +36,7 @@ use jos_hv::mmio::{self, Access};
 use jos_hv::msr::{Answer, VirtualMsrs};
 use jos_hv::platform::{Effect, Platform};
 use jos_hv::stats::ExitStats;
+use jos_hv::virtio::GuestRam;
 use jos_hv::walk::{self, GuestPhys, Paging};
 use jos_hv::Vendor;
 
@@ -269,6 +272,25 @@ impl GuestPhys for GuestMemory {
     }
 }
 
+impl GuestRam for GuestMemory {
+    fn write(&mut self, gpa: u64, data: &[u8]) -> bool {
+        let inside = gpa
+            .checked_add(data.len() as u64)
+            .is_some_and(|end| end <= self.size);
+        if inside {
+            // SAFETY: as in `read`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    data.as_ptr(),
+                    (self.host_base + gpa) as *mut u8,
+                    data.len(),
+                )
+            };
+        }
+        inside
+    }
+}
+
 /// The leaves of a second-level map, with the vendor's entry format.
 #[derive(Debug, Clone, Copy)]
 pub enum Leaf {
@@ -359,11 +381,28 @@ fn prepare_entry(
     Ok(())
 }
 
+/// Let the devices work in guest memory, and print what they say.
+fn service_devices(label: &str, platform: &mut Platform, ram: &mut GuestMemory) {
+    platform.service(ram);
+    while let Some(out) = platform.take_output() {
+        match out {
+            Ok(line) => println!("{label}> {line}"),
+            Err(note) => println!("{label}: {note}"),
+        }
+    }
+}
+
 /// `hlt` with interrupts enabled: the guest waits for its next
 /// interrupt, so the host sleeps until a device raises one.
-fn wait_for_interrupt(platform: &mut Platform, timer: &mut Timer) -> Result<(), String> {
+fn wait_for_interrupt(
+    label: &str,
+    platform: &mut Platform,
+    ram: &mut GuestMemory,
+    timer: &mut Timer,
+) -> Result<(), String> {
     loop {
         platform.update(cpu::rdtsc());
+        service_devices(label, platform, ram);
         if platform.interrupt_pending() {
             return Ok(());
         }
@@ -450,7 +489,9 @@ pub fn run_guest(
 ) -> Outcome {
     let mut msrs = VirtualMsrs::new();
     let mut timer = Timer::default();
+    let mut ram = *memory;
     let outcome = loop {
+        service_devices(label, platform, &mut ram);
         if let Err(e) = prepare_entry(vcpu, platform, &mut timer) {
             break Outcome::Stopped(e);
         }
@@ -476,7 +517,7 @@ pub fn run_guest(
             ExitKind::Hlt if !vcpu.interrupts_enabled() => break Outcome::Halted,
             ExitKind::Hlt => vcpu
                 .skip_instruction()
-                .and_then(|()| wait_for_interrupt(platform, &mut timer)),
+                .and_then(|()| wait_for_interrupt(label, platform, &mut ram, &mut timer)),
             ExitKind::Io(io) => match handle_io(vcpu.regs(), io, platform) {
                 Ok(Effect::Reset) => break Outcome::Reset,
                 Ok(Effect::PowerOff) => break Outcome::PoweredOff,

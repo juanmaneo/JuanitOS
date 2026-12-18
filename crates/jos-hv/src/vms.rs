@@ -15,6 +15,7 @@ use jos_hv::platform::{Clock, Platform};
 use jos_hv::rtc::DateTime;
 use jos_hv::seg::StartState;
 use jos_hv::stats::ExitStats;
+use jos_hv::virtio::Devices;
 use jos_hv::Vendor;
 
 use crate::arch::smp::Trampoline;
@@ -43,6 +44,7 @@ pub struct Job {
     pub cr3: u64,
     pub tsc_hz: u64,
     pub now: DateTime,
+    pub devices: Devices,
 }
 
 /// How a VM ended.
@@ -76,6 +78,7 @@ pub fn run(job: Job, gdt: gdt::Loaded) -> Report {
         cr3,
         tsc_hz,
         now,
+        devices,
     } = job;
     let host = vm::vmx::HostState { gdt, cr3 };
     let built: Result<Box<dyn Vcpu>, String> = match vendor {
@@ -102,6 +105,7 @@ pub fn run(job: Job, gdt: gdt::Loaded) -> Report {
         },
         now,
     );
+    platform.attach(devices);
     let outcome = vm::run_guest(&label, vcpu.as_mut(), &memory, &mut stats, &mut platform);
     let cycles = cpu::rdtsc().wrapping_sub(started);
     Report {

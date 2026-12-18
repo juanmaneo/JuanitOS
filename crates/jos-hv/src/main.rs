@@ -17,6 +17,10 @@
 //! - a flat binary for 0000:7C00, `\EFI\JUANITOS\GUEST.BIN`;
 //! - the built-in real-to-long-mode guest of [`vm::guest`].
 //!
+//! A Linux VM also gets virtio devices ([`devices`]): a disk if the
+//! volume has `\EFI\JUANITOS\GUEST\DISK`, a console, and a network card
+//! on a switch shared with the other VMs.
+//!
 //! Every VM runs its own copy of it, as far as memory goes. The kernel
 //! relays the guests' consoles, reports how each ended on the screen and
 //! the serial port, then resets the machine.
@@ -44,6 +48,7 @@ extern crate alloc;
 mod arch;
 mod console;
 mod cpu;
+mod devices;
 mod fb;
 mod heap;
 mod mem;
@@ -249,8 +254,14 @@ struct Loaded {
     about: Vec<String>,
 }
 
-/// Put the guest into fresh guest memory.
-fn load_guest(pm: &mut PhysMemory, guest: &Guest, tsc_hz: u64) -> Result<Loaded, String> {
+/// Put the guest into fresh guest memory; a Linux kernel is told about
+/// its virtio devices with `devices` (command-line arguments).
+fn load_guest(
+    pm: &mut PhysMemory,
+    guest: &Guest,
+    tsc_hz: u64,
+    devices: &str,
+) -> Result<Loaded, String> {
     match guest {
         Guest::BootSector { image, source } => {
             let memory = GuestMemory::new(pm, GUEST_MEM_BYTES)?;
@@ -272,9 +283,11 @@ fn load_guest(pm: &mut PhysMemory, guest: &Guest, tsc_hz: u64) -> Result<Loaded,
             let k = Kernel::parse(kernel).map_err(|e| alloc::format!("{LINUX_KERNEL}: {e}"))?;
             let mut cmdline =
                 alloc::format!("{LINUX_BASE_CMDLINE} tsc_early_khz={}", tsc_hz / 1000);
-            if !extra.is_empty() {
-                cmdline.push(' ');
-                cmdline.push_str(extra);
+            for more in [devices, extra.as_str()] {
+                if !more.is_empty() {
+                    cmdline.push(' ');
+                    cmdline.push_str(more);
+                }
             }
             let initrd_len = initrd.as_ref().map(|i| i.len() as u64);
             let plan = linux::plan(&k, initrd_len, &cmdline, LINUX_MEM_BYTES)?;
@@ -395,6 +408,18 @@ fn run() -> bool {
     // 3. The guest, time, date and processors, while the firmware can
     // still tell.
     let guest = find_guest();
+    let linux = matches!(guest, Guest::Linux { .. });
+    let disk = if linux {
+        devices::load_disk().unwrap_or_else(|e| {
+            println!("Disk: {e}");
+            None
+        })
+    } else {
+        None
+    };
+    if let Some(image) = disk {
+        println!("Disk: {} KiB image for the VMs", image.len() >> 10);
+    }
     let tsc_hz = measure_tsc();
     let now = firmware_time();
     println!(
@@ -472,6 +497,7 @@ fn run() -> bool {
         }
     };
     let mut jobs: Vec<Job> = Vec::new();
+    let hub = (linux && !others.is_empty()).then(|| devices::Hub::new(others.len() + 1));
     for i in 0..=others.len() {
         let frames = match pm.carve(vms::VM_FRAMES) {
             Ok(frames) => frames,
@@ -480,7 +506,20 @@ fn run() -> bool {
                 break;
             }
         };
-        let loaded = match load_guest(&mut pm, &guest, tsc_hz).and_then(|loaded| {
+        let devices = if linux {
+            devices::for_vm(&mut pm, i, disk, hub)
+        } else {
+            Ok(jos_hv::virtio::Devices::new())
+        };
+        let devices = match devices {
+            Ok(devices) => devices,
+            Err(e) => {
+                println!("VM {i}: {e}");
+                break;
+            }
+        };
+        let cmdline = devices.linux_cmdline();
+        let loaded = match load_guest(&mut pm, &guest, tsc_hz, &cmdline).and_then(|loaded| {
             // One virtual CPU per VM.
             let acpi = guest_acpi::tables(1);
             loaded.memory.load(guest_acpi::RSDP_ADDR, &acpi)?;
@@ -506,6 +545,7 @@ fn run() -> bool {
             cr3,
             tsc_hz,
             now,
+            devices,
         });
     }
     drop(guest);
