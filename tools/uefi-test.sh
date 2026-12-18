@@ -10,6 +10,9 @@
 #   tools/uefi-test.sh loader-only [L] # control: FreeBSD's loader.efi alone (verbose text boot)
 #   tools/uefi-test.sh firewall        # jos-firewall.efi with two virtio-nets + config disk;
 #                                      # tools/fw-client.py plays the downstream qube
+#   tools/uefi-test.sh hv              # jos-hv.efi: the hypervisor kernel runs its built-in
+#                                      # guest (needs KVM: VT-x/AMD-V cannot be emulated)
+#   tools/uefi-test.sh hv-shot         # same without the exit device, to capture the screen
 #   tools/uefi-test.sh build           # just (re)build the .efi files and images
 #
 # Everything lands in $JOS_WORK/uefi-test/ (JOS_WORK defaults to
@@ -47,7 +50,7 @@ accel="-accel tcg"
 [ -w /dev/kvm ] && accel="-accel kvm -cpu host"
 
 build() {
-	for c in jos-boot jos-firewall; do
+	for c in jos-boot jos-firewall jos-hv; do
 		(cd "$here/crates/$c" && cargo build --release --target-dir "$here/target/uefi")
 	done
 }
@@ -73,9 +76,11 @@ fat_image() {
 
 # run <name> <seconds> <qemu args...>; set RUN_CLIENT to a command that is
 # started 8 s after QEMU and whose exit status becomes the run's result.
+# QEMU's own exit status (isa-debug-exit) is left in $qemu_status.
 run() {
 	name=$1; secs=$2; shift 2
 	client_status=0
+	qemu_status=0
 	log="$out/$name.serial.log"
 	# The monitor is a loopback TCP port derived from our pid: Unix sockets
 	# cannot live on some mounts (WSL's DrvFs) and are refused by some
@@ -106,7 +111,7 @@ run() {
 		fi
 	done
 	kill $pid 2>/dev/null || true
-	wait $pid 2>/dev/null || true
+	wait $pid || qemu_status=$?
 	echo "--- $name: serial log ---"
 	cat "$log" 2>/dev/null || true
 	ls "$out"/"$name"-*.ppm 2>/dev/null | tail -3
@@ -155,6 +160,21 @@ firewall)
 		-netdev socket,id=down,listen=:7777 -device virtio-net-pci,netdev=down,addr=0x4,mac=02:4a:00:00:00:02,romfile= \
 		-drive format=raw,file="$raw",if=none,id=cfg \
 		-device virtio-blk-pci,drive=cfg,addr=0x1e ;;
+hv)
+	[ -w /dev/kvm ] || { echo "hv needs KVM (/dev/kvm): the hypervisor kernel runs real VT-x/AMD-V"; exit 1; }
+	[ -f "$uefi/jos-hv.efi" ] || build
+	fat_image "$out/hv.img" 4 "$uefi/jos-hv.efi=EFI/BOOT/BOOTX64.EFI"
+	# The kernel reports its result on the isa-debug-exit port: 0x10 when
+	# the guest halted cleanly (QEMU exits 33), 0x11 otherwise (35).
+	run hv 30 -drive format=raw,file="$out/hv.img" \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04
+	[ "$qemu_status" -eq 33 ] || { echo "hv: kernel reported failure (qemu exit $qemu_status)"; exit 1; }
+	echo "hv: guest ran and halted" ;;
+hv-shot)
+	[ -w /dev/kvm ] || { echo "hv-shot needs KVM (/dev/kvm)"; exit 1; }
+	[ -f "$uefi/jos-hv.efi" ] || build
+	fat_image "$out/hv.img" 4 "$uefi/jos-hv.efi=EFI/BOOT/BOOTX64.EFI"
+	run hv-shot 12 -drive format=raw,file="$out/hv.img" ;;
 *)
-	sed -n 2,14p "$0"; exit 2 ;;
+	sed -n 2,17p "$0"; exit 2 ;;
 esac

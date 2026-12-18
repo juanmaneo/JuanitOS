@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//! The hardware-independent half of `jos-hv`, the JuanitOS hypervisor
+//! kernel: everything that is plain arithmetic on the values the
+//! virtualisation extensions hand us, so it can be unit-tested on the
+//! development host. `main.rs` and its modules wire this to the firmware,
+//! the CPU and the guest.
+//!
+//! What lives here:
+//!
+//! - [`ctrl`]: fitting the VMX controls we want into what the CPU allows;
+//! - [`decode`]: the exit qualification of VM exits (I/O ports, control
+//!   registers) in both the Intel and the AMD encoding;
+//! - [`cpuid`]: the CPUID the guest sees;
+//! - [`layout`]: physical memory (the firmware memory map, page-table
+//!   arithmetic, EPT and NPT entries) and the guest's address space;
+//! - [`seg`]: segment descriptors for a guest starting in real mode;
+//! - [`guest_io`]: the guest's serial output, line by line;
+//! - [`stats`]: counting VM exits for the summary at the end.
+//!
+//! # Why a hypervisor kernel
+//!
+//! JuanitOS runs its qubes under FreeBSD's bhyve today. This crate is the
+//! long-term replacement: a type-1 hypervisor written in Rust, booted
+//! straight from UEFI firmware (the same way Xen or xhyve's ancestor, the
+//! Darwin kernel, take the machine), with FreeBSD and the qubes as its
+//! guests. Like bhyve it needs second-level address translation (EPT on
+//! Intel, NPT on AMD) and runs guests from the reset state, so a guest
+//! needs no paravirtualised boot path.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+pub mod cpuid;
+pub mod ctrl;
+pub mod decode;
+pub mod guest_io;
+pub mod layout;
+pub mod seg;
+pub mod stats;
+
+/// The CPU vendor, from CPUID leaf 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Vendor {
+    /// "GenuineIntel": VT-x (VMX) with EPT.
+    Intel,
+    /// "AuthenticAMD" (and Hygon's "HygonGenuine"): AMD-V (SVM) with NPT.
+    Amd,
+    Other,
+}
+
+impl Vendor {
+    /// The vendor from the CPUID leaf 0 registers, in the order the
+    /// string is spelled (ebx, edx, ecx).
+    pub fn from_cpuid(ebx: u32, edx: u32, ecx: u32) -> Self {
+        let mut s = [0u8; 12];
+        s[..4].copy_from_slice(&ebx.to_le_bytes());
+        s[4..8].copy_from_slice(&edx.to_le_bytes());
+        s[8..].copy_from_slice(&ecx.to_le_bytes());
+        match &s {
+            b"GenuineIntel" => Vendor::Intel,
+            b"AuthenticAMD" | b"HygonGenuine" => Vendor::Amd,
+            _ => Vendor::Other,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Vendor::Intel => "Intel VT-x",
+            Vendor::Amd => "AMD-V",
+            Vendor::Other => "unknown vendor",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vendor_strings() {
+        // "GenuineIntel" = "Genu" "ineI" "ntel" in ebx, edx, ecx.
+        let w = |s: &[u8]| u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+        assert_eq!(
+            Vendor::from_cpuid(w(b"Genu"), w(b"ineI"), w(b"ntel")),
+            Vendor::Intel
+        );
+        assert_eq!(
+            Vendor::from_cpuid(w(b"Auth"), w(b"enti"), w(b"cAMD")),
+            Vendor::Amd
+        );
+        assert_eq!(
+            Vendor::from_cpuid(w(b"Hygo"), w(b"nGen"), w(b"uine")),
+            Vendor::Amd
+        );
+        assert_eq!(Vendor::from_cpuid(0, 0, 0), Vendor::Other);
+        assert_eq!(Vendor::Intel.name(), "Intel VT-x");
+        assert_eq!(Vendor::Amd.name(), "AMD-V");
+        assert_eq!(Vendor::Other.name(), "unknown vendor");
+    }
+}

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # Root workspace, and the standalone UEFI workspaces' own target/ dirs
-# (crates/jos-boot, crates/jos-firewall)
+# (crates/jos-boot, crates/jos-firewall, crates/jos-hv)
 target/
 /release/out
 # Former scratch location; tools/ now use target/work (wiped by `cargo clean`)

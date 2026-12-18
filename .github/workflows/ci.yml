@@ -52,6 +52,7 @@ jobs:
             .
             crates/jos-boot
             crates/jos-firewall
+            crates/jos-hv
       - run: cargo xtask ci
       - uses: actions/upload-artifact@v6
         if: always()

@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: BSD-3-Clause
+[package]
+name = "jos-hv"
+description = "JuanitOS hypervisor kernel: a type-1 hypervisor in Rust (Intel VT-x/EPT and AMD-V/NPT) that UEFI firmware boots directly"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-3-Clause"
+repository = "https://github.com/juanmaneo/JuanitOS"
+authors = ["The JuanitOS authors - see AUTHORS"]
+
+# Standalone workspace: this crate builds for x86_64-unknown-uefi (see
+# .cargo/config.toml) and must not be pulled into the host workspace. The
+# pure logic in src/lib.rs is tested on the host with
+#   cargo test --lib --target x86_64-unknown-linux-gnu
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[[bin]]
+name = "jos-hv"
+path = "src/main.rs"
+# A no_std/no_main binary has nothing to test and its panic handler
+# clashes with the test harness.
+test = false
+bench = false
+
+[dependencies]
+jos-gfx = { path = "../jos-gfx" }
+# The heap behind `alloc`: the firmware's pool allocator is gone once
+# boot services are exited, so the kernel brings its own from the start.
+linked_list_allocator = { version = "0.10", default-features = false, features = ["use_spin"] }
+uefi = { version = "0.41", default-features = false, features = ["alloc"] }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = true
+codegen-units = 1
+debug = true
+
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+indexing_slicing = "warn"
+unreachable = "warn"
+todo = "warn"
+unimplemented = "warn"
