@@ -343,6 +343,9 @@ mod tests {
         r.write(0x70, 0x40, 0);
         r.write(0x71, 0xab, 0);
         assert_eq!(at(&r, 0x40, 0), 0xab);
+        // Past the 128 bytes of CMOS RAM: dropped, and reads float high.
+        r.set_ram(0x80, 1);
+        assert_eq!(r.ram(0x80), 0xff);
     }
 
     /// Found by fuzzing (`devices`): setting the year in the last century

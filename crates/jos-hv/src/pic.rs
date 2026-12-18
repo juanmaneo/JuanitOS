@@ -188,12 +188,14 @@ impl Pic {
     /// now in service.
     pub fn acknowledge(&mut self) -> Option<u8> {
         let irq = self.master.best(self.master_irr())?;
-        if irq != CASCADE {
-            return Some(self.master.accept(irq));
+        // The cascade line is only raised when the slave has a candidate.
+        match self.slave.best(self.slave.irr) {
+            Some(from_slave) if irq == CASCADE => {
+                self.master.accept(CASCADE);
+                Some(self.slave.accept(from_slave))
+            }
+            _ => Some(self.master.accept(irq)),
         }
-        let from_slave = self.slave.best(self.slave.irr)?;
-        self.master.accept(CASCADE);
-        Some(self.slave.accept(from_slave))
     }
 
     /// `in` from one of the four ports.

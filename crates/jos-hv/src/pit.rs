@@ -112,10 +112,8 @@ impl Channel {
 
     /// When the next rising edge happens, in absolute ticks.
     fn next_edge(&self) -> Option<u64> {
+        // Counting (`since`) implies a loaded count.
         let since = self.since?;
-        if !self.loaded {
-            return None;
-        }
         let target = if self.periodic() {
             (self.edges_seen + 1) * self.reload
         } else if self.edges_seen == 0 {
@@ -290,11 +288,9 @@ impl Pit {
     }
 
     fn command(&mut self, value: u8, now: u64) {
-        let select = value >> 6;
-        if select != 3 {
-            if let Some(c) = self.channels.get_mut(usize::from(select)) {
-                c.control(value, now);
-            }
+        // Channel 3 is not one: that is the read-back command.
+        if let Some(c) = self.channels.get_mut(usize::from(value >> 6)) {
+            c.control(value, now);
             return;
         }
         // Read-back: bit 5 clear latches the counts, bit 4 clear the
@@ -457,6 +453,21 @@ mod tests {
         assert_eq!(p.read(0x43, 0), 0xff);
         assert_eq!(p.read(0x40, 0), 0);
         p.write(0x44, 0, 0);
+        // Count only, channel 1, low-byte access: then its status, mode 2.
+        p.write(0x43, 0x54, 0);
+        p.write(0x41, 10, 0);
+        p.write(0x43, 0xd4, 3);
+        assert_eq!(p.read(0x41, 5), 7);
+        p.write(0x43, 0xe4, 5);
+        assert_eq!(p.read(0x41, 5), 0x80 | 0x10 | 0x04);
+        // High-byte access in the status.
+        p.write(0x43, 0x64, 0);
+        p.write(0x43, 0xe4, 0);
+        assert_eq!(p.read(0x41, 0), 0x80 | 0x40 | 0x20 | 0x04);
+        // Nothing loaded on channel 0: no edges, no interrupt.
+        let mut p = Pit::new();
+        assert!(!p.take_irq0(1 << 20));
+        assert_eq!(p.next_irq0(), None);
     }
 
     #[test]

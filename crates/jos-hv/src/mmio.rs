@@ -545,6 +545,15 @@ mod tests {
         assert!(decode(&[0xa1, 0, 0], Mode::Bits64).is_err());
         assert!(decode(&[0x01, 0x00], Mode::Bits64).is_err(), "add");
         assert!(decode(&[0x66; 20], Mode::Bits64).is_err(), "too long");
+        // Cut off before or inside the memory operand.
+        for cut in [
+            &[0xc7][..],
+            &[0xc7, 0x80, 0],
+            &[0x0f, 0xb6],
+            &[0x0f, 0xb7, 0x80],
+        ] {
+            assert!(decode(cut, Mode::Bits64).is_err(), "{cut:x?}");
+        }
     }
 
     #[test]

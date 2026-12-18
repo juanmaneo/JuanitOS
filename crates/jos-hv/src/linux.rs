@@ -103,15 +103,21 @@ fn u8_at(b: &[u8], at: usize) -> Option<u8> {
 }
 
 fn u16_at(b: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?))
+    b.get(at..)
+        .and_then(<[u8]>::first_chunk)
+        .map(|w| u16::from_le_bytes(*w))
 }
 
 fn u32_at(b: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
+    b.get(at..)
+        .and_then(<[u8]>::first_chunk)
+        .map(|w| u32::from_le_bytes(*w))
 }
 
 fn u64_at(b: &[u8], at: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(b.get(at..at + 8)?.try_into().ok()?))
+    b.get(at..)
+        .and_then(<[u8]>::first_chunk)
+        .map(|w| u64::from_le_bytes(*w))
 }
 
 fn put(b: &mut [u8], at: usize, bytes: &[u8]) {
@@ -141,19 +147,22 @@ impl<'a> Kernel<'a> {
         if u16_at(image, BOOT_FLAG) != Some(0xaa55) || u32_at(image, HEADER_MAGIC) != Some(MAGIC) {
             return Err("not a Linux kernel (no boot sector flag or HdrS header)");
         }
-        let version = u16_at(image, VERSION).ok_or(short)?;
+        // The boot sector and at least one setup sector: every field below
+        // (the setup header ends by 0x301) is in there.
+        let setup: &[u8; 1024] = image.first_chunk().ok_or(short)?;
+        let version = u16_at(setup, VERSION).unwrap_or_default();
         if version < MIN_VERSION {
             return Err("boot protocol older than 2.10");
         }
-        if u8_at(image, LOADFLAGS).ok_or(short)? & LOADED_HIGH == 0 {
+        if u8_at(setup, LOADFLAGS).unwrap_or_default() & LOADED_HIGH == 0 {
             return Err("a zImage, not a bzImage");
         }
-        let setup_sects = match u8_at(image, SETUP_SECTS).ok_or(short)? {
+        let setup_sects = match u8_at(setup, SETUP_SECTS).unwrap_or_default() {
             0 => 4,
             n => usize::from(n),
         };
-        let header_end = 0x202 + usize::from(u8_at(image, 0x201).ok_or(short)?);
-        let header = image.get(SETUP_SECTS..header_end).ok_or(short)?;
+        let header_end = 0x202 + usize::from(u8_at(setup, 0x201).unwrap_or_default());
+        let header = setup.get(SETUP_SECTS..header_end).unwrap_or_default();
         let payload = image.get((setup_sects + 1) * 512..).ok_or(short)?;
         if payload.is_empty() {
             return Err("no protected-mode kernel after the setup code");
@@ -162,10 +171,10 @@ impl<'a> Kernel<'a> {
             header,
             payload,
             version,
-            cmdline_size: u32_at(image, CMDLINE_SIZE).ok_or(short)?,
-            initrd_addr_max: u32_at(image, INITRD_ADDR_MAX).ok_or(short)?,
-            pref_address: u64_at(image, PREF_ADDRESS).ok_or(short)?,
-            init_size: u32_at(image, INIT_SIZE).ok_or(short)?,
+            cmdline_size: u32_at(setup, CMDLINE_SIZE).unwrap_or_default(),
+            initrd_addr_max: u32_at(setup, INITRD_ADDR_MAX).unwrap_or_default(),
+            pref_address: u64_at(setup, PREF_ADDRESS).unwrap_or_default(),
+            init_size: u32_at(setup, INIT_SIZE).unwrap_or_default(),
         })
     }
 
@@ -293,15 +302,14 @@ mod tests {
     }
 
     #[test]
-    fn parses_the_header() -> Result<(), &'static str> {
+    fn parses_the_header() {
         let img = image(1000);
-        let k = Kernel::parse(&img)?;
+        let k = Kernel::parse(&img).unwrap();
         assert_eq!(k.payload.len(), 1000);
         assert_eq!(k.version, 0x020f);
         assert_eq!(k.header.len(), 0x26c - 0x1f1);
         // 16 MiB + 64 MiB of decompression room.
         assert_eq!(k.footprint_end(), 0x500_0000);
-        Ok(())
     }
 
     #[test]
@@ -323,18 +331,23 @@ mod tests {
             Ok(1536 + 2000 - 2560)
         );
         let img = image(10);
-        assert_eq!(
-            Kernel::parse(img.get(..0x207).unwrap_or(&[])),
-            Err("too short for a bzImage")
-        );
+        assert_eq!(Kernel::parse(&img[..0x207]), Err("too short for a bzImage"));
+        // Four setup sectors, but the image ends in the third.
+        let mut img = image(10);
+        put(&mut img, SETUP_SECTS, &[4]);
+        assert_eq!(Kernel::parse(&img), Err("too short for a bzImage"));
+        // Writes past the end are dropped.
+        let mut two = [0u8; 2];
+        put(&mut two, 1, &[1, 2]);
+        assert_eq!(two, [0, 0]);
     }
 
     #[test]
-    fn plans_the_zero_page() -> Result<(), String> {
+    fn plans_the_zero_page() {
         let img = image(4096);
-        let k = Kernel::parse(&img)?;
+        let k = Kernel::parse(&img).unwrap();
         let ram = 256 << 20;
-        let p = plan(&k, Some(5000), "console=ttyS0", ram)?;
+        let p = plan(&k, Some(5000), "console=ttyS0", ram).unwrap();
         let zp = &p.boot_params;
         assert_eq!(zp.len(), 4096);
         assert_eq!(u32_at(zp, HEADER_MAGIC), Some(MAGIC));
@@ -357,13 +370,12 @@ mod tests {
         // No RAM disk.
         let p = plan(&k, None, "", ram).map(|p| p.initrd_addr);
         assert_eq!(p, Ok(None));
-        Ok(())
     }
 
     #[test]
-    fn refuses_what_does_not_fit() -> Result<(), &'static str> {
+    fn refuses_what_does_not_fit() {
         let img = image(4096);
-        let k = Kernel::parse(&img)?;
+        let k = Kernel::parse(&img).unwrap();
         assert!(plan(&k, None, "", 64 << 20).is_err(), "decompression room");
         let long = "x".repeat(2047);
         assert!(plan(&k, None, &long, 256 << 20).is_err(), "command line");
@@ -373,33 +385,30 @@ mod tests {
         );
         assert!(plan(&k, Some(u64::MAX), "", 256 << 20).is_err(), "RAM disk");
         assert_eq!(e820_map(0).get(3).map(|e| e.size), Some(0));
-        Ok(())
     }
 
     /// Found by fuzzing (`linux`): a `pref_address` near the top of the
     /// address space overflowed the kernel's footprint.
     #[test]
-    fn absurd_pref_address() -> Result<(), &'static str> {
+    fn absurd_pref_address() {
         let mut img = image(10);
         put(&mut img, PREF_ADDRESS, &u64::MAX.to_le_bytes());
-        let k = Kernel::parse(&img)?;
+        let k = Kernel::parse(&img).unwrap();
         assert_eq!(k.footprint_end(), u64::MAX);
         assert!(plan(&k, None, "", u64::MAX - 1).is_err());
-        Ok(())
     }
 
     /// Found by the `linux` fuzz target's layout check: an image that
     /// takes any command line got one that ran into the kernel.
     #[test]
-    fn command_line_below_the_kernel() -> Result<(), &'static str> {
+    fn command_line_below_the_kernel() {
         let mut img = image(10);
         put(&mut img, CMDLINE_SIZE, &u32::MAX.to_le_bytes());
-        let k = Kernel::parse(&img)?;
+        let k = Kernel::parse(&img).unwrap();
         let room = (KERNEL_ADDR - CMDLINE_ADDR) as usize;
         let ram = 256 << 20;
         assert!(plan(&k, None, &"x".repeat(room), ram).is_err());
-        let p = plan(&k, None, &"x".repeat(room - 1), ram).map_err(|_| "refused")?;
+        let p = plan(&k, None, &"x".repeat(room - 1), ram).unwrap();
         assert_eq!(CMDLINE_ADDR + p.cmdline.len() as u64, KERNEL_ADDR);
-        Ok(())
     }
 }

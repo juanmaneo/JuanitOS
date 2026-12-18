@@ -35,11 +35,15 @@ fn checksum_ok(bytes: &[u8]) -> bool {
 }
 
 fn le32(b: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
+    b.get(at..)
+        .and_then(<[u8]>::first_chunk)
+        .map(|w| u32::from_le_bytes(*w))
 }
 
 fn le64(b: &[u8], at: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(b.get(at..at + 8)?.try_into().ok()?))
+    b.get(at..)
+        .and_then(<[u8]>::first_chunk)
+        .map(|w| u64::from_le_bytes(*w))
 }
 
 fn read_vec(mem: &dyn Memory, addr: u64, len: usize) -> Option<Vec<u8>> {
@@ -153,13 +157,9 @@ mod tests {
     }
 
     fn fix_checksum(b: &mut [u8], sum_at: usize) {
-        if let Some(slot) = b.get_mut(sum_at) {
-            *slot = 0;
-        }
+        b[sum_at] = 0;
         let sum = b.iter().fold(0u8, |s, x| s.wrapping_add(*x));
-        if let Some(slot) = b.get_mut(sum_at) {
-            *slot = 0u8.wrapping_sub(sum);
-        }
+        b[sum_at] = 0u8.wrapping_sub(sum);
     }
 
     fn table(sig: &[u8; 4], body: &[u8]) -> Vec<u8> {
@@ -196,9 +196,7 @@ mod tests {
     }
 
     fn put(mem: &mut Mem, at: usize, bytes: &[u8]) {
-        if let Some(d) = mem.0.get_mut(at..at + bytes.len()) {
-            d.copy_from_slice(bytes);
-        }
+        mem.0[at..at + bytes.len()].copy_from_slice(bytes);
     }
 
     fn rsdp(revision: u8, root: u64) -> Vec<u8> {
@@ -273,14 +271,10 @@ mod tests {
 
         let mut mem = machine(2, &[&local_apic(0, 1)]);
         // A bad MADT checksum.
-        if let Some(b) = mem.0.get_mut(0x3000 + 40) {
-            *b ^= 1;
-        }
+        mem.0[0x3000 + 40] ^= 1;
         assert_eq!(cpus(&mem, 0x100), Err("the MADT is invalid".into()));
         // A bad extended RSDP checksum.
-        if let Some(b) = mem.0.get_mut(0x100 + 32) {
-            *b ^= 1;
-        }
+        mem.0[0x100 + 32] ^= 1;
         assert_eq!(
             cpus(&mem, 0x100),
             Err("the ACPI 2.0 RSDP fails its checksum".into())
@@ -326,6 +320,10 @@ mod tests {
         let mut mem = Mem(vec![0; 0x100]);
         let mut h = table(b"APIC", &[]);
         h[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        put(&mut mem, 0, &h);
+        assert_eq!(read_table(&mem, 0), None);
+        // A header whose table runs past the end of memory.
+        h[4..8].copy_from_slice(&0x200u32.to_le_bytes());
         put(&mut mem, 0, &h);
         assert_eq!(read_table(&mem, 0), None);
     }

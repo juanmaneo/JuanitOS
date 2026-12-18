@@ -110,20 +110,20 @@ fn walk_32(mem: &dyn GuestPhys, paging: &Paging, linear: u64) -> Option<u64> {
 /// unmapped page and still have a whole instruction before it).
 pub fn read_virtual(mem: &dyn GuestPhys, paging: &Paging, linear: u64, buf: &mut [u8]) -> usize {
     let mut done = 0;
-    while done < buf.len() {
+    let mut rest = buf;
+    while !rest.is_empty() {
         let at = linear.wrapping_add(done as u64);
         let Some(gpa) = translate(mem, paging, at) else {
             break;
         };
         let in_page = (0x1000 - (at & 0xfff)) as usize;
-        let end = buf.len().min(done + in_page);
-        let Some(chunk) = buf.get_mut(done..end) else {
-            break;
-        };
+        let n = in_page.min(rest.len());
+        let (chunk, tail) = core::mem::take(&mut rest).split_at_mut(n);
         if !mem.read(gpa, chunk) {
             break;
         }
-        done = end;
+        done += chunk.len();
+        rest = tail;
     }
     done
 }
@@ -145,15 +145,11 @@ mod tests {
         }
         fn put32(&mut self, at: u64, v: u64) {
             let at = at as usize;
-            if let Some(d) = self.0.get_mut(at..at + 4) {
-                d.copy_from_slice(&(v as u32).to_le_bytes());
-            }
+            self.0[at..at + 4].copy_from_slice(&(v as u32).to_le_bytes());
         }
         fn put64(&mut self, at: u64, v: u64) {
             let at = at as usize;
-            if let Some(d) = self.0.get_mut(at..at + 8) {
-                d.copy_from_slice(&v.to_le_bytes());
-            }
+            self.0[at..at + 8].copy_from_slice(&v.to_le_bytes());
         }
     }
 
@@ -249,6 +245,12 @@ mod tests {
         ram.put64(0x2000 + 16, 0x0080_0000 | 0x83);
         assert_eq!(translate(&ram, &p, 0xc040_0123), Some(0x80_0123));
         assert_eq!(translate(&ram, &p, 0x0040_0123), None);
+        // The PDPT outside RAM.
+        let p = Paging {
+            cr3: 0xffff_f000,
+            ..p
+        };
+        assert_eq!(translate(&ram, &p, 0xc040_0123), None);
     }
 
     #[test]
@@ -271,6 +273,11 @@ mod tests {
         assert_eq!(translate(&ram, &p, 0xc000_1234), None);
         p.cr4 = CR4_PSE;
         assert_eq!(translate(&ram, &p, 0xc000_1234), Some(0x3_0040_1234));
+        // The page table, then the directory, outside RAM.
+        ram.put32(0x1000 + 4 * 768, 0xffff_f000 | 3);
+        assert_eq!(translate(&ram, &p, 0xc000_1234), None);
+        p.cr3 = 0xffff_f000;
+        assert_eq!(translate(&ram, &p, 0xc000_1234), None);
     }
 
     #[test]

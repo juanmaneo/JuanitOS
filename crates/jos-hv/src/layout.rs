@@ -270,6 +270,7 @@ mod tests {
         assert_eq!(m.free(), PAGE);
         assert_eq!(m.top(), PHYS_LIMIT);
         assert_eq!(m.alloc(1, 1 << 63), None);
+        assert_eq!(m.alloc(u64::MAX / PAGE, PAGE), None, "end overflows");
         assert_eq!(m.alloc(1, PAGE), Some(PHYS_LIMIT - PAGE));
         assert_eq!(identity_map_top(u64::MAX, 0), PHYS_LIMIT);
         assert_eq!(identity_map_top(0, u64::MAX), PHYS_LIMIT);

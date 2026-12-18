@@ -230,4 +230,12 @@ mod tests {
         assert_eq!(guest_view(0x8000_0002, 0, all(), false), all());
         assert_eq!(word(&[1]), 0);
     }
+
+    #[test]
+    fn bit_lists() {
+        // The masks are built at compile time; check the builder at run time.
+        assert_eq!(bits(&[]), 0);
+        assert_eq!(bits(&[0, 31, 0]), 0x8000_0001);
+        assert_eq!(bits(&[7, 9, 12, 14]), EXT1_EDX_HIDE);
+    }
 }

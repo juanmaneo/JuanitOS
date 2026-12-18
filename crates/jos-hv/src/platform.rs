@@ -420,4 +420,20 @@ mod tests {
         p.mmio_write(0xfed0_0000, 4, 1);
         assert_eq!(p.mmio_read(0xfed0_0000, 4), 0xffff_ffff);
     }
+
+    #[test]
+    fn pic_and_pit_read_back() {
+        let mut p = pc();
+        p.write(0x21, 1, 0xfb, 0);
+        p.write(0xa1, 1, 0xfe, 0);
+        assert_eq!(p.read(0x21, 1, 0), 0xfb);
+        assert_eq!(p.read(0xa1, 1, 0), 0xfe);
+        // Channel 0, low/high, mode 2, 1000: 990 ten ticks later.
+        let start = CLOCK.tsc_at(0);
+        p.write(0x43, 1, 0x34, start);
+        p.write(0x40, 1, 0xe8, start);
+        p.write(0x40, 1, 0x03, start);
+        assert_eq!(p.read(0x40, 1, CLOCK.tsc_at(10)), 0xde);
+        assert_eq!(p.read(0x40, 1, CLOCK.tsc_at(10)), 0x03);
+    }
 }

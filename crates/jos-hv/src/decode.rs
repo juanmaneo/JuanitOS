@@ -189,6 +189,7 @@ pub fn svm_exit_name(code: u64) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
 
     #[test]
     fn io_from_vmx() {
@@ -255,5 +256,34 @@ mod tests {
         assert_eq!(svm_exit_name(0x4e), "exception");
         assert_eq!(svm_exit_name(u64::MAX), "VMRUN failed: invalid VMCB");
         assert_eq!(svm_exit_name(0x1234), "other");
+    }
+
+    #[test]
+    fn every_exit_has_its_own_name() {
+        // The reasons the SDM and APM define (VMX 19-27: one group).
+        let vmx: Vec<u16> = (0..=58)
+            .filter(|r| ![5, 6, 11, 17, 35, 38, 42, 45, 56].contains(r))
+            .filter(|r| !(20..=27).contains(r))
+            .collect();
+        let names: Vec<&str> = vmx.iter().map(|&r| vmx_exit_name(r)).collect();
+        assert!(names.iter().all(|n| *n != "other"), "{names:?}");
+        let mut unique = names.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(names.len(), unique.len());
+        assert_eq!(vmx_exit_name(5), "other");
+
+        let svm: Vec<u64> = (0x60..=0x8d)
+            .filter(|c| ![0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d].contains(c))
+            .filter(|c| ![0x70, 0x71, 0x73, 0x74, 0x77, 0x7e, 0x88, 0x8c].contains(c))
+            .chain([0x00, 0x20, 0x40, 0x400, u64::MAX])
+            .collect();
+        let names: Vec<&str> = svm.iter().map(|&c| svm_exit_name(c)).collect();
+        assert!(names.iter().all(|n| *n != "other"), "{names:?}");
+        let mut unique = names.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(names.len(), unique.len());
+        assert_eq!(svm_exit_name(0x66), "other");
     }
 }
