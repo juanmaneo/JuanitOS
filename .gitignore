@@ -6,3 +6,6 @@ target/
 # Former scratch location; tools/ now use target/work (wiped by `cargo clean`)
 /work
 __pycache__/
+
+# Parallel agent worktrees (integration scratch)
+.wt/
