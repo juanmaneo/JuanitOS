@@ -12,7 +12,7 @@
 //!                                 coverage of the workspace and UEFI libs, gated by coverage.toml
 //! cargo xtask fuzz [target] [--time SECS]
 //!                                 run jos-hv's fuzz targets (cargo-fuzz, pinned nightly)
-//! cargo xtask screenshots         regenerate docs/images (installer, splash)
+//! cargo xtask screenshots         regenerate docs/images (installer, splash, Mac picker)
 //! ```
 //!
 //! Extra arguments after `--` go to the underlying cargo commands (e.g.
@@ -123,7 +123,7 @@ cargo xtask <task> [options] [-- <cargo args>]
                          (default 60) with cargo-fuzz on the pinned nightly; --smoke is
                          ci's short fixed-seed run; crashes land in
                          crates/jos-hv/fuzz/artifacts/<target>/
-  screenshots            regenerate docs/images (installer pages, boot card)
+  screenshots            regenerate docs/images (installer pages, boot card, Mac picker)
 ";
 
 fn root() -> anyhow::Result<PathBuf> {
@@ -587,6 +587,24 @@ fn screenshots(ctx: &Ctx) -> anyhow::Result<()> {
             "--",
             "screenshots",
             &images_s,
+        ],
+    )?;
+    let mac_files = ctx.root.join("target/mac-files");
+    let mac_preview = images.join("mac-picker.png");
+    cargo(
+        ctx,
+        &ctx.root,
+        &[
+            "run",
+            "-q",
+            "-p",
+            "jos-release",
+            "--",
+            "mac-files",
+            "--out",
+            &mac_files.to_string_lossy(),
+            "--preview",
+            &mac_preview.to_string_lossy(),
         ],
     )?;
     let card = images.join("boot-card.png");
