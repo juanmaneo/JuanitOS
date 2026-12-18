@@ -2955,6 +2955,7 @@ mod tests {
         let b = Builder {
             firewall_image: Some(s.put("fw.img", b"fw")),
             boot_efi: Some(s.put("boot.efi", b"efi")),
+            hv_efi: Some(s.put("hv.efi", b"hv")),
             ..real_builder(&m, &profile, &s.0)
         };
         let obj = b.chain_object_path();
