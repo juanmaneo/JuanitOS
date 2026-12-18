@@ -6,6 +6,8 @@
 # (SHA-256).
 #
 #   tools/fetch-freebsd.sh loader        # base.txz -> target/work/freebsd/boot/loader.efi
+#   tools/fetch-freebsd.sh kernel [M..]  # kernel.txz -> target/work/freebsd/boot/kernel/kernel
+#                                        # (and modules M.ko next to it), for jos-hv
 #   tools/fetch-freebsd.sh vm            # qcow2 VM image for `jos-release builder`
 #
 # Version/arch default to the release profile (release/juanitos.toml).
@@ -48,6 +50,24 @@ loader)
 	verify "$work/base.txz" "$work/MANIFEST"
 	(cd "$work" && tar -xJf base.txz ./boot/loader.efi ./boot/defaults/loader.conf 2>/dev/null)
 	ls -la "$work/boot/loader.efi" ;;
+kernel)
+	shift
+	echo "==> FreeBSD $ver $arch kernel"
+	fetch "$mirror/$arch/$ver/MANIFEST" "$work/MANIFEST"
+	fetch "$mirror/$arch/$ver/kernel.txz" "$work/kernel.txz"
+	verify "$work/kernel.txz" "$work/MANIFEST"
+	# The members still missing, rebuilt in place of the arguments.
+	set -- ./boot/kernel/kernel "$@"
+	for f; do
+		shift
+		case $f in
+		./*) ;;
+		*) f=./boot/kernel/${f%.ko}.ko ;;
+		esac
+		[ -f "$work/$f" ] || set -- "$@" "$f"
+	done
+	[ $# -eq 0 ] || (cd "$work" && tar -xJf kernel.txz "$@")
+	ls -la "$work/boot/kernel/kernel" ;;
 vm)
 	# Since 15.0 the VM images carry the root file system in their name.
 	img="FreeBSD-$ver-$arch-zfs.qcow2"
@@ -62,5 +82,5 @@ vm)
 	[ -f "$work/$img" ] || xz -dk "$work/$img.xz"
 	ls -la "$work/$img" ;;
 *)
-	sed -n 2,9p "$0"; exit 2 ;;
+	sed -n 2,11p "$0"; exit 2 ;;
 esac
