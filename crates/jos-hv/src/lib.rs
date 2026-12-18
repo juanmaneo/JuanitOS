@@ -32,6 +32,7 @@
 //!   [`interrupts`] (devices raise numbered lines there), [`pm`] (ACPI
 //!   PM registers and timer) and [`guest_acpi`] (the RSDP, MADT, FADT and
 //!   DSDT the guest finds);
+//! - [`switch`]: the Ethernet switch between VMs;
 //! - [`guest_io`]: the guest's serial output, line by line;
 //! - [`stats`]: counting VM exits for the summary at the end.
 //!
@@ -70,6 +71,7 @@ pub mod pm;
 pub mod rtc;
 pub mod seg;
 pub mod stats;
+pub mod switch;
 pub mod uart;
 pub mod walk;
 
