@@ -406,23 +406,31 @@ hv-freebsd)
 	[ -f "$uefi/jos-hv.efi" ] || build
 	kernel=${2:-$work/freebsd/boot/kernel/kernel}
 	[ -f "$kernel" ] || "$here/tools/fetch-freebsd.sh" kernel
+	# The root file system: /rescue, and an /etc/rc that powers off.
+	"$here/tools/hv-freebsd-root.sh" "$out/hv-freebsd-root.iso"
 	# The kernel environment, as /boot/loader.conf would set it.
 	conf="$out/LOADER.CONF"
 	printf '%s\n' 'boot_verbose="YES"' 'kern.panic_reboot_wait_time="0"' > "$conf"
-	fat_image "$out/hv-freebsd.img" 64 \
+	fat_image "$out/hv-freebsd.img" 96 \
 		"$uefi/jos-hv.efi=EFI/BOOT/BOOTX64.EFI" \
 		"$kernel=EFI/JUANITOS/GUEST/KERNEL" \
-		"$conf=EFI/JUANITOS/GUEST/LOADER.CONF"
+		"$conf=EFI/JUANITOS/GUEST/LOADER.CONF" \
+		"$out/hv-freebsd-root.iso=EFI/JUANITOS/GUEST/MFSROOT"
 	echo "hv-freebsd: $kernel"
-	RUN_MEM=1024 run hv-freebsd 60 -drive format=raw,file="$out/hv-freebsd.img" \
+	RUN_MEM=1024 run hv-freebsd 90 -drive format=raw,file="$out/hv-freebsd.img" \
 		-device isa-debug-exit,iobase=0xf4,iosize=0x04
 	# Milestones, in boot order: the kernel's first words, its view of
-	# the CPU and of memory.
-	for want in 'guest> Copyright (c) 1992-' 'guest> CPU: ' 'guest> real memory  = '; do
+	# the CPU and memory, the APICs and timers from ACPI, the root file
+	# system, userland (/etc/rc), and the ACPI power-off.
+	for want in 'guest> Copyright (c) 1992-' 'guest> CPU: ' 'guest> real memory  = ' \
+		'guest> ioapic0 <Version 1.1> irqs 0-23' 'guest> Timecounter "ACPI-fast"' \
+		'guest> Trying to mount root from cd9660:/dev/md0' \
+		'guest> JuanitOS: FreeBSD userland is up' 'guest: powered off after'; do
 		grep -qF "$want" "$log" || { echo "hv-freebsd: no '$want' on the console"; exit 1; }
 	done
-	echo "hv-freebsd: FreeBSD started; its last words:"
-	grep '^guest> ' "$log" | tail -n 5 ;;
+	[ "$qemu_status" -eq 33 ] || { echo "hv-freebsd: jos-hv reported failure (qemu exit $qemu_status)"; exit 1; }
+	grep '^guest> JuanitOS: ' "$log"
+	echo "hv-freebsd: FreeBSD booted to userland and powered off" ;;
 *)
 	sed -n 2,31p "$0"; exit 2 ;;
 esac
