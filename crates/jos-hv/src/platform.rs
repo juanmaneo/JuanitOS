@@ -23,9 +23,10 @@
 //!
 //! Every other port is an empty ISA bus: reads are all ones, writes
 //! vanish (port 0x80, the POST-code and delay port, among them). The
-//! same goes for the rest of physical memory above RAM: a probe (say, of
-//! a chipset register the kernel knows from real hardware) reads all
-//! ones, which drivers take for "nothing here".
+//! same goes for the rest of physical memory above RAM, but for the
+//! [`virtio`] devices from [`virtio::MMIO_BASE`] on: elsewhere a probe
+//! (say, of a chipset register the kernel knows from real hardware)
+//! reads all ones, which drivers take for "nothing here".
 
 use alloc::string::String;
 
@@ -36,6 +37,7 @@ use crate::pit::{Pit, PIT_HZ};
 use crate::pm::{Pm, PM_TIMER_HZ};
 use crate::rtc::{DateTime, Rtc};
 use crate::uart::Uart;
+use crate::virtio::{self, Devices, GuestRam};
 
 pub const COM1: u16 = 0x3f8;
 pub const DEBUGCON: u16 = 0xe9;
@@ -105,7 +107,7 @@ impl Clock {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Platform {
     clock: Clock,
     irqs: Interrupts,
@@ -118,6 +120,9 @@ pub struct Platform {
     /// channel-check enables.
     port_b: u8,
     pci_address: u32,
+    virtio: Devices,
+    /// The TSC at the last [`Platform::update`].
+    now: u64,
 }
 
 impl Platform {
@@ -133,7 +138,14 @@ impl Platform {
             console: GuestConsole::new(),
             port_b: 0,
             pci_address: 0,
+            virtio: Devices::new(),
+            now: 0,
         }
+    }
+
+    /// Plug the guest's virtio devices in.
+    pub fn attach(&mut self, devices: Devices) {
+        self.virtio = devices;
     }
 
     /// `in` of `size` bytes from `port` at TSC value `tsc`.
@@ -240,11 +252,17 @@ impl Platform {
     /// Interrupt lines that are levels follow their device.
     fn sync(&mut self) {
         self.irqs.set_irq(COM1_IRQ, self.uart.irq());
+        let lines: [Option<(u8, bool)>; virtio::IRQS.len()] =
+            core::array::from_fn(|i| self.virtio.irqs().nth(i));
+        for (irq, level) in lines.into_iter().flatten() {
+            self.irqs.set_irq(irq, level);
+        }
     }
 
     /// Bring time-driven devices up to `tsc`: timer interrupts that are
     /// due are raised.
     pub fn update(&mut self, tsc: u64) {
+        self.now = tsc;
         if self.pit.take_irq0(self.clock.pit_ticks(tsc)) {
             self.irqs.pulse_irq(0);
         }
@@ -267,7 +285,10 @@ impl Platform {
     /// A load of `size` bytes from device memory at `gpa`, at TSC value
     /// `tsc`.
     pub fn mmio_read(&mut self, gpa: u64, size: u8, tsc: u64) -> u64 {
-        let value = self.irqs.mmio_read(gpa, size, tsc).unwrap_or(u64::MAX);
+        let value = match self.virtio.read(gpa, size) {
+            Some(v) => v,
+            None => self.irqs.mmio_read(gpa, size, tsc).unwrap_or(u64::MAX),
+        };
         match size {
             1 => value & 0xff,
             2 => value & 0xffff,
@@ -279,7 +300,9 @@ impl Platform {
     /// A store of `size` bytes of `value` to device memory at `gpa`, at
     /// TSC value `tsc`.
     pub fn mmio_write(&mut self, gpa: u64, size: u8, value: u64, tsc: u64) {
-        self.irqs.mmio_write(gpa, size, value, tsc);
+        if !self.virtio.write(gpa, size, value) {
+            self.irqs.mmio_write(gpa, size, value, tsc);
+        }
     }
 
     /// `rdmsr` (`write` is `None`) or `wrmsr` of a device's MSR (the
@@ -288,13 +311,35 @@ impl Platform {
         self.irqs.msr(msr, write, tsc)
     }
 
-    /// The TSC value at which a device next has something to say.
+    /// Let the devices that work in guest memory do so (the virtio
+    /// devices, on their queues), then raise the interrupts they ask
+    /// for. Call before every entry, and while the guest waits.
+    pub fn service(&mut self, ram: &mut dyn GuestRam) {
+        self.virtio.service(ram);
+        self.sync();
+    }
+
+    /// A line from the guest's virtio console, or a device's complaint
+    /// (`Err`), for the log.
+    pub fn take_output(&mut self) -> Option<Result<String, String>> {
+        match self.virtio.take_line() {
+            Some(line) => Some(Ok(line)),
+            None => self.virtio.take_note().map(Err),
+        }
+    }
+
+    /// The TSC value at which a device next has something to say. A
+    /// network card is polled for frames every millisecond.
     pub fn next_event(&self) -> Option<u64> {
         let pit = self.pit.next_irq0().map(|ticks| self.clock.tsc_at(ticks));
-        match (pit, self.irqs.next_event()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let poll = self
+            .virtio
+            .polled()
+            .then(|| self.now.saturating_add(self.clock.hz / 1000));
+        [pit, self.irqs.next_event(), poll]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// The guest's unfinished console line, at its end.
@@ -538,5 +583,104 @@ mod tests {
         p.write(0x40, 1, 0x03, start);
         assert_eq!(p.read(0x40, 1, CLOCK.tsc_at(10)), 0xde);
         assert_eq!(p.read(0x40, 1, CLOCK.tsc_at(10)), 0x03);
+    }
+
+    #[test]
+    fn virtio_console_end_to_end() {
+        use crate::virtio::console::Console;
+        use crate::virtio::testing::{Driver, Ram};
+        use alloc::boxed::Box;
+
+        let mut p = pc();
+        for (port, v) in [(0x20, 0x11), (0x21, 0x30), (0x21, 4), (0x21, 1), (0x21, 0)] {
+            p.write(port, 1, v, 0);
+        }
+        let mut devices = Devices::new();
+        devices.add(Box::new(Console::new())).unwrap();
+        p.attach(devices);
+        let base = virtio::MMIO_BASE;
+        assert_eq!(p.mmio_read(base, 4, 0), 0x7472_6976);
+        assert_eq!(p.mmio_read(base + 8, 4, 0), 3);
+        // The driver's start-up, with the transmit queue at 0x4000.
+        let mut tx = Driver::at(0x4000, 4);
+        tx.avail = 0x5000;
+        tx.used = 0x6000;
+        for (reg, v) in [
+            (0x70, 1),
+            (0x70, 3),
+            (0x24, 1),
+            (0x20, 1),
+            (0x70, 0xb),
+            (0x30, 1),
+            (0x38, 4),
+            (0x80, 0x4000),
+            (0x90, 0x5000),
+            (0xa0, 0x6000),
+            (0x44, 1),
+            (0x70, 0xf),
+        ] {
+            p.mmio_write(base + reg, 4, v, 0);
+        }
+        assert_eq!(p.mmio_read(base + 0x70, 4, 0), 0xf);
+        let mut ram = Ram::new(0x10000);
+        ram.put(0x8000, b"hi\r\n");
+        tx.chain(&mut ram, 0, &[(0x8000, 4, false)]);
+        p.mmio_write(base + 0x50, 4, 1, 0);
+        p.service(&mut ram);
+        // Line 5 rose.
+        assert!(p.interrupt_pending());
+        assert_eq!(p.acknowledge(), Some(0x35));
+        assert_eq!(p.take_output(), Some(Ok(String::from("hi"))));
+        assert_eq!(p.take_output(), None);
+        p.mmio_write(base + 0x64, 4, 1, 0);
+        p.write(0x20, 1, 0x20, 0);
+        p.service(&mut ram);
+        assert!(!p.interrupt_pending());
+        // A buffer outside guest RAM breaks the device, and says so.
+        tx.chain(&mut ram, 1, &[(0x10_0000, 4, false)]);
+        p.mmio_write(base + 0x50, 4, 1, 0);
+        p.service(&mut ram);
+        assert_eq!(
+            p.take_output(),
+            Some(Err(String::from(
+                "virtio-console: output outside guest RAM; the device needs a reset"
+            )))
+        );
+        assert!(p.interrupt_pending());
+        // Not polled: no events of its own.
+        assert_eq!(p.next_event(), None);
+    }
+
+    #[test]
+    fn network_cards_are_polled() {
+        use crate::virtio::net::{Link, Net};
+        use alloc::boxed::Box;
+        use alloc::vec::Vec;
+
+        #[derive(Debug)]
+        struct Silent;
+        impl Link for Silent {
+            fn send(&mut self, _frame: &[u8]) {}
+            fn receive(&mut self) -> Option<Vec<u8>> {
+                None
+            }
+        }
+        let mut silent = Silent;
+        silent.send(&[]);
+        assert_eq!(silent.receive(), None);
+        let mut p = pc();
+        let mut devices = Devices::new();
+        devices
+            .add(Box::new(Net::new([2, 0, 0, 0, 0, 1], Box::new(silent))))
+            .unwrap();
+        p.attach(devices);
+        p.update(5000);
+        assert_eq!(p.next_event(), Some(5000 + 1_000_000));
+        // The timer, when sooner, comes first.
+        p.write(0x43, 1, 0x34, 5000);
+        p.write(0x40, 1, 10, 5000);
+        p.write(0x40, 1, 0, 5000);
+        let due = p.next_event().unwrap();
+        assert!(due < 5000 + 1_000_000);
     }
 }

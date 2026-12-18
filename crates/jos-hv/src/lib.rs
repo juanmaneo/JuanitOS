@@ -32,7 +32,8 @@
 //!   [`interrupts`] (devices raise numbered lines there), [`pm`] (ACPI
 //!   PM registers and timer) and [`guest_acpi`] (the RSDP, MADT, FADT and
 //!   DSDT the guest finds);
-//! - [`switch`]: the Ethernet switch between VMs;
+//! - [`virtio`]: virtio devices on the MMIO transport (disk, console,
+//!   network card), and [`switch`], the Ethernet switch between VMs;
 //! - [`guest_io`]: the guest's serial output, line by line;
 //! - [`stats`]: counting VM exits for the summary at the end.
 //!
@@ -73,6 +74,7 @@ pub mod seg;
 pub mod stats;
 pub mod switch;
 pub mod uart;
+pub mod virtio;
 pub mod walk;
 
 /// The CPU vendor, from CPUID leaf 0.
