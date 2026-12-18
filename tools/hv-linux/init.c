@@ -10,6 +10,8 @@
  *   load order) are loaded, as udev would: distribution kernels build
  *   virtio_mmio as a module, which then binds the devices ACPI
  *   described (LNRO0005 in the DSDT).
+ * - It sleeps a moment: the kernel idles in `hlt` until its timer, and
+ *   how long the sleep took tells whether jos-hv woke it on time.
  * - hvc0 (virtio-console) gets a line of its own.
  * - /dev/vda (virtio-blk), if there is one, is mounted (ext4), its
  *   /signature printed, a file written, the file system unmounted, the
@@ -88,6 +90,10 @@ enum {
   LINGER_ROUNDS = 15,
   ROUND_US = 200000,
   US_PER_S = 1000000,
+  /* The nap: how long, and the clock's units. */
+  NAP_MS = 100,
+  MS_PER_S = 1000,
+  NS_PER_MS = 1000000,
 };
 
 __attribute__((format(printf, 1, 2))) static void say(const char* fmt, ...) {
@@ -97,6 +103,24 @@ __attribute__((format(printf, 1, 2))) static void say(const char* fmt, ...) {
   (void)vprintf(fmt, ap);
   va_end(ap);
   (void)fflush(stdout);
+}
+
+/* Milliseconds on the monotonic clock. */
+static long now_ms() {
+  struct timespec t = {};
+
+  (void)clock_gettime(CLOCK_MONOTONIC, &t);
+  return ((long)t.tv_sec * MS_PER_S) + (t.tv_nsec / NS_PER_MS);
+}
+
+/* Sleep NAP_MS and say how long that took. */
+static void nap() {
+  struct timespec want = {};
+  long start = now_ms();
+
+  want.tv_nsec = (long)NAP_MS * NS_PER_MS;
+  (void)nanosleep(&want, NULL);
+  say("Slept %d ms in %ld ms\n", NAP_MS, now_ms() - start);
 }
 
 /* The contents of `path`, NUL-terminated; its length, or -1. */
@@ -475,6 +499,7 @@ int main() {
   printf("Hello from Linux userspace on JuanitOS hv (%s %s %s)\n", u.sysname,
          u.release, u.machine);
   fflush(stdout);
+  nap();
 
   (void)mkdir("/proc", DIR_MODE);
   (void)mount("proc", "/proc", "proc", 0, NULL);

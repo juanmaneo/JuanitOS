@@ -377,6 +377,12 @@ hv-linux|hv-linux-shot|hv-linux-smp|hv-linux-shadow|hv-linux-sched)
 			{ echo "hv-linux-sched: not every Linux VM reached userspace"; exit 1; }
 		[ "$(grep -c '^vm[0-3]> LOC: *[1-9][0-9]* *Local timer' "$log")" -eq 4 ] || \
 			{ echo "hv-linux-sched: not every Linux VM ran on its local APIC timer"; exit 1; }
+		# Idle in hlt, each was woken on time by its timer: /init's
+		# 100 ms sleep took less than 150 ms despite the contention.
+		[ "$(grep -cE '^vm[0-3]> Slept 100 ms in 1[0-4][0-9] ms' "$log")" -eq 4 ] || \
+			{ echo "hv-linux-sched: a Linux VM was not woken on time"; exit 1; }
+		[ "$(grep -cE '^vm[0-3]: halted after .* [1-9][0-9]* waits?, [1-9][0-9]* preemptions?' "$log")" -eq 4 ] || \
+			{ echo "hv-linux-sched: some Linux VM never waited or was never preempted"; exit 1; }
 		echo "hv-linux-sched: four Linux VMs on two CPUs booted to userspace and halted"
 		exit 0
 	fi
