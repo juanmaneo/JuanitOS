@@ -23,6 +23,10 @@
 //!   accesses can be emulated;
 //! - [`linux`]: Linux's x86 boot protocol (bzImage header, zero page,
 //!   e820 map, where the kernel, command line and initrd go);
+//! - [`freebsd`]: a FreeBSD/amd64 kernel booted as bhyveload does it
+//!   (ELF segments at their physical addresses, symbols, preloaded
+//!   modules, the static environment, the preload metadata, the
+//!   loader's page tables and the long-mode entry);
 //! - the guest's platform, the legacy PC devices every x86 kernel
 //!   expects: [`pic`] (8259 pair), [`pit`] (8254 timer), [`rtc`] (CMOS
 //!   clock), [`uart`] (16550 serial port), wired together on the I/O
@@ -56,6 +60,7 @@ pub mod acpi;
 pub mod cpuid;
 pub mod ctrl;
 pub mod decode;
+pub mod freebsd;
 pub mod guest_acpi;
 pub mod guest_io;
 pub mod interrupts;

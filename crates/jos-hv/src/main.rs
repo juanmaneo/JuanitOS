@@ -11,6 +11,9 @@
 //!
 //! The guest is, in order of preference, from the boot volume:
 //!
+//! - a FreeBSD/amd64 kernel, `\EFI\JUANITOS\GUEST\KERNEL`, with an
+//!   optional `LOADER.CONF` (kernel environment) and `MFSROOT` (an md(4)
+//!   root image) next to it, booted as bhyveload does ([`jos_hv::freebsd`]);
 //! - a Linux kernel, `\EFI\JUANITOS\GUEST\VMLINUZ`, with an optional
 //!   `INITRD` and `CMDLINE` (extra arguments) next to it, booted through
 //!   the x86 boot protocol on a PC of [`jos_hv::platform`] devices;
@@ -59,6 +62,7 @@ mod vms;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use jos_hv::freebsd;
 use jos_hv::guest_acpi;
 use jos_hv::layout::{
     self, GUEST_ENTRY_IP, GUEST_IMAGE_MAX, GUEST_LOAD_ADDR, GUEST_MEM_BYTES, GUEST_STACK_SP,
@@ -86,6 +90,11 @@ const GUEST_FILE: &CStr16 = uefi::cstr16!("\\EFI\\JUANITOS\\GUEST.BIN");
 const LINUX_KERNEL: &CStr16 = uefi::cstr16!("\\EFI\\JUANITOS\\GUEST\\VMLINUZ");
 const LINUX_INITRD: &CStr16 = uefi::cstr16!("\\EFI\\JUANITOS\\GUEST\\INITRD");
 const LINUX_CMDLINE: &CStr16 = uefi::cstr16!("\\EFI\\JUANITOS\\GUEST\\CMDLINE");
+const FREEBSD_KERNEL: &CStr16 = uefi::cstr16!("\\EFI\\JUANITOS\\GUEST\\KERNEL");
+const FREEBSD_CONF: &CStr16 = uefi::cstr16!("\\EFI\\JUANITOS\\GUEST\\LOADER.CONF");
+const FREEBSD_MFSROOT: &CStr16 = uefi::cstr16!("\\EFI\\JUANITOS\\GUEST\\MFSROOT");
+/// A FreeBSD guest's memory.
+const FREEBSD_MEM_BYTES: u64 = 512 << 20;
 
 /// A Linux guest's memory.
 const LINUX_MEM_BYTES: u64 = 256 << 20;
@@ -192,6 +201,12 @@ enum Guest {
         initrd: Option<Vec<u8>>,
         extra: String,
     },
+    /// A FreeBSD kernel, its `loader.conf` and md(4) root image.
+    FreeBsd {
+        kernel: Vec<u8>,
+        conf: String,
+        mfsroot: Option<Vec<u8>>,
+    },
 }
 
 /// The guest from the volume this image was loaded from, or the
@@ -206,6 +221,14 @@ fn find_guest() -> Guest {
             source: "built in",
         };
     };
+    if let Ok(kernel) = fs.read(FREEBSD_KERNEL) {
+        let conf = fs.read(FREEBSD_CONF).unwrap_or_default();
+        return Guest::FreeBsd {
+            kernel,
+            conf: String::from_utf8_lossy(&conf).into_owned(),
+            mfsroot: fs.read(FREEBSD_MFSROOT).ok(),
+        };
+    }
     if let Ok(kernel) = fs.read(LINUX_KERNEL) {
         let initrd = fs.read(LINUX_INITRD).ok();
         let extra = fs
@@ -307,6 +330,33 @@ fn load_guest(pm: &mut PhysMemory, guest: &Guest, tsc_hz: u64) -> Result<Loaded,
                     ),
                     alloc::format!("  command line: {cmdline}"),
                 ],
+            })
+        }
+        Guest::FreeBsd {
+            kernel,
+            conf,
+            mfsroot,
+        } => {
+            let k = freebsd::Kernel::parse(kernel)
+                .map_err(|e| alloc::format!("{FREEBSD_KERNEL}: {e}"))?;
+            let mut env = freebsd::Env::defaults();
+            env.parse_conf(conf);
+            let modules: Vec<_> = mfsroot
+                .iter()
+                .map(|m| freebsd::Module::md_image(m))
+                .collect();
+            if let Some(m) = modules.first() {
+                env.default_root(m.data);
+            }
+            let plan = freebsd::plan(&k, &modules, &env, FREEBSD_MEM_BYTES)?;
+            let memory = GuestMemory::new(pm, FREEBSD_MEM_BYTES)?;
+            for chunk in &plan.chunks {
+                memory.load(chunk.gpa, &chunk.bytes)?;
+            }
+            Ok(Loaded {
+                memory,
+                start: plan.start,
+                about: plan.about(&k, &modules, &env),
             })
         }
     }
