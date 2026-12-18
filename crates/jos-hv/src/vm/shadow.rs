@@ -301,6 +301,11 @@ impl Mmu {
                 let va = operand.linear(mode, &get, next, cpu.seg_base);
                 Some(self.shadow.invlpg(t, va))
             }
+            other => {
+                return Err(alloc::format!(
+                    "{other:?} at {linear:#x} is not a paging instruction"
+                ))
+            }
         };
         Ok(match done {
             Some(flush) => {

@@ -45,12 +45,14 @@
 //! everything is dropped and filling starts over.
 //!
 //! [`regs`] has the guest-visible control-register rules and the values
-//! the CPU runs with; [`insn`] decodes the intercepted instructions on
-//! CPUs that do not describe them.
+//! the values the CPU runs with; [`insn`] decodes the intercepted instructions on
+//! CPUs that do not describe them; [`vm86`] runs real mode on VT-x without
+//! unrestricted guest.
 
 pub mod guest;
 pub mod insn;
 pub mod regs;
+pub mod vm86;
 
 use self::guest::{Miss, Size, Walk};
 use crate::msr::{CR0_PG, CR4_PAE, EFER_LMA, EFER_NXE};

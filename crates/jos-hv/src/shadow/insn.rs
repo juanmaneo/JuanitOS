@@ -7,6 +7,12 @@
 //! (0F 06), `smsw`/`lmsw` with a register operand (0F 01 /4, /6) and
 //! `invlpg` (0F 01 /7), whose memory operand is turned into the linear
 //! address it names.
+//!
+//! Real mode run as virtual-8086 mode (VT-x without unrestricted guest)
+//! traps every privileged instruction as #GP, so the few a real-mode
+//! program uses are decoded too: `hlt` (F4), `rdmsr`/`wrmsr` (0F 32,
+//! 0F 30), `invd`/`wbinvd` (0F 08, 0F 09) and `lgdt`/`lidt` (0F 01 /2,
+//! /3).
 
 use alloc::string::String;
 
@@ -95,6 +101,15 @@ pub enum Op {
         gpr: u8,
     },
     Invlpg(Memory),
+    Hlt,
+    Rdmsr,
+    Wrmsr,
+    /// `invd` or `wbinvd`: nothing to do for a guest.
+    CacheFlush,
+    /// `lgdt m`: the operand size says how much of the base it loads.
+    Lgdt(Memory),
+    /// `lidt m`.
+    Lidt(Memory),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,7 +117,8 @@ pub struct Insn {
     pub len: u8,
     pub op: Op,
     /// Operand size in bytes (a control-register move is 8 in 64-bit
-    /// code, 4 elsewhere; `smsw` follows the operand-size prefix).
+    /// code, 4 elsewhere; `smsw`, `lgdt` and `lidt` follow the
+    /// operand-size prefix).
     pub size: u8,
 }
 
@@ -207,6 +223,15 @@ fn memory(
     Ok(m)
 }
 
+/// The address size of a memory operand.
+fn addr_size(mode: Mode, prefix: bool) -> u8 {
+    match (mode, prefix) {
+        (Mode::Bits64, false) => 8,
+        (Mode::Bits64, true) | (Mode::Bits32, false) | (Mode::Bits16, true) => 4,
+        (Mode::Bits32, true) | (Mode::Bits16, false) => 2,
+    }
+}
+
 /// Decode the instruction at the start of `bytes`.
 pub fn decode(bytes: &[u8], mode: Mode) -> Result<Insn, String> {
     let mut at = 0;
@@ -238,18 +263,27 @@ pub fn decode(bytes: &[u8], mode: Mode) -> Result<Insn, String> {
         rex = b;
         b = byte(bytes, &mut at)?;
     }
-    if b != 0x0f {
-        return Err(alloc::format!("opcode {b:#04x}"));
-    }
-    let op2 = byte(bytes, &mut at)?;
     let wide = mode == Mode::Bits64;
     let cr_size = if wide { 8 } else { 4 };
-    if op2 == 0x06 {
-        return Ok(Insn {
-            len: at as u8,
-            op: Op::Clts,
+    let simple = |len: usize, op| {
+        Ok(Insn {
+            len: len as u8,
+            op,
             size: cr_size,
-        });
+        })
+    };
+    match b {
+        0xf4 => return simple(at, Op::Hlt),
+        0x0f => {}
+        _ => return Err(alloc::format!("opcode {b:#04x}")),
+    }
+    let op2 = byte(bytes, &mut at)?;
+    match op2 {
+        0x06 => return simple(at, Op::Clts),
+        0x08 | 0x09 => return simple(at, Op::CacheFlush),
+        0x30 => return simple(at, Op::Wrmsr),
+        0x32 => return simple(at, Op::Rdmsr),
+        _ => {}
     }
     let modrm = byte(bytes, &mut at)?;
     let reg = (modrm >> 3) & 7;
@@ -269,20 +303,22 @@ pub fn decode(bytes: &[u8], mode: Mode) -> Result<Insn, String> {
         }
         0x01 if modrm >> 6 == 3 && reg == 4 => Op::Smsw { gpr: rm },
         0x01 if modrm >> 6 == 3 && reg == 6 => Op::Lmsw { gpr: rm },
-        0x01 if modrm >> 6 != 3 && reg == 7 => {
-            let addr_size = match (mode, addrsize_prefix) {
-                (Mode::Bits64, false) => 8,
-                (Mode::Bits64, true) | (Mode::Bits32, false) | (Mode::Bits16, true) => 4,
-                (Mode::Bits32, true) | (Mode::Bits16, false) => 2,
-            };
-            Op::Invlpg(memory(bytes, &mut at, modrm, addr_size, rex, seg)?)
+        0x01 if modrm >> 6 != 3 && matches!(reg, 2 | 3 | 7) => {
+            let size = addr_size(mode, addrsize_prefix);
+            let m = memory(bytes, &mut at, modrm, size, rex, seg)?;
+            match reg {
+                2 => Op::Lgdt(m),
+                3 => Op::Lidt(m),
+                _ => Op::Invlpg(m),
+            }
         }
         _ => return Err(alloc::format!("opcode 0x0f {op2:#04x} /{reg}")),
     };
     let size = match op {
         Op::Smsw { .. } if wide && rex & 8 != 0 => 8,
-        Op::Smsw { .. } if (mode == Mode::Bits16) != opsize_prefix => 2,
-        Op::Smsw { .. } => 4,
+        Op::Lgdt(_) | Op::Lidt(_) if wide => 8,
+        Op::Smsw { .. } | Op::Lgdt(_) | Op::Lidt(_) if (mode == Mode::Bits16) != opsize_prefix => 2,
+        Op::Smsw { .. } | Op::Lgdt(_) | Op::Lidt(_) => 4,
         _ => cr_size,
     };
     Ok(Insn {
@@ -367,6 +403,32 @@ mod tests {
         assert!(decode(&[0x90], Mode::Bits64).is_err());
         assert!(decode(&[0x0f], Mode::Bits64).is_err());
         assert!(decode(&[0x66; 20], Mode::Bits64).is_err());
+    }
+
+    #[test]
+    fn real_mode_privileged() {
+        assert_eq!(op(&[0xf4], Mode::Bits16), (1, Op::Hlt, 4));
+        assert_eq!(op(&[0x0f, 0x32], Mode::Bits16), (2, Op::Rdmsr, 4));
+        assert_eq!(op(&[0x66, 0x0f, 0x30], Mode::Bits16), (3, Op::Wrmsr, 4));
+        assert_eq!(op(&[0x0f, 0x08], Mode::Bits16), (2, Op::CacheFlush, 4));
+        assert_eq!(op(&[0x0f, 0x09], Mode::Bits64), (2, Op::CacheFlush, 8));
+        // lgdt [0x7c40]: 16-bit operand (24 bits of base) unless 66.
+        let i = decode(&[0x0f, 0x01, 0x16, 0x40, 0x7c], Mode::Bits16).unwrap();
+        let Op::Lgdt(m) = i.op else { panic!() };
+        assert_eq!((i.len, i.size, m.base, m.disp), (5, 2, None, 0x7c40));
+        let i = decode(&[0x66, 0x0f, 0x01, 0x1f], Mode::Bits16).unwrap();
+        let Op::Lidt(m) = i.op else { panic!() };
+        assert_eq!((i.len, i.size, m.base), (4, 4, Some(3)));
+        let i = decode(&[0x0f, 0x01, 0x18], Mode::Bits32).unwrap();
+        assert_eq!((i.size, m.addr_size), (4, 2));
+        let i = decode(&[0x0f, 0x01, 0x10], Mode::Bits64).unwrap();
+        assert!(matches!(i.op, Op::Lgdt(_)));
+        assert_eq!(i.size, 8);
+        // smsw keeps 4 bytes in 64-bit code without REX.W; lgdt of a
+        // register is not an instruction.
+        assert_eq!(op(&[0x0f, 0x01, 0xe3], Mode::Bits64).2, 4);
+        assert!(decode(&[0x0f, 0x01, 0xd0], Mode::Bits16).is_err());
+        assert!(decode(&[0xf3, 0xf4], Mode::Bits16).is_ok());
     }
 
     fn regs(n: u8) -> u64 {
