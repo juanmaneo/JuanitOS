@@ -21,6 +21,8 @@
 #                                      # (RUN_SMP=4 RUN_MEM=2048 for four VMs)
 #   tools/uefi-test.sh hv-linux-smp [K]  # same on 4 CPUs: four Linux VMs at once
 #   tools/uefi-test.sh boot-hv         # jos-boot's menu -> "Hypervisor kernel" -> jos-hv
+#   tools/uefi-test.sh mac             # the Intel Mac ESP layout (docs/mac.md): jos-boot only
+#                                      # at System/Library/CoreServices/boot.efi, no BOOTX64
 #   tools/uefi-test.sh build           # just (re)build the .efi files and images
 #
 # Everything lands in $JOS_WORK/uefi-test/ (JOS_WORK defaults to
@@ -243,6 +245,39 @@ boot-hv)
 	grep -q 'guest> Hello from a real-mode guest' "$log" || \
 		{ echo "boot-hv: the guest did not run"; exit 1; }
 	echo "boot-hv: jos-boot chain-loaded jos-hv and the guest halted" ;;
+mac)
+	[ -w /dev/kvm ] || { echo "mac needs KVM (/dev/kvm)"; exit 1; }
+	[ -f "$uefi/jos-boot.efi" ] && [ -f "$uefi/jos-hv.efi" ] || build
+	mac="$out/mac-files"
+	rm -rf "$mac"
+	(cd "$here" && cargo run -q -p jos-release -- mac-files --out "$mac")
+	cs=System/Library/CoreServices
+	# jos-hv stands in for loader.efi: it reports on isa-debug-exit.
+	fat_image "$out/mac.img" 8 \
+		"$uefi/jos-boot.efi=$cs/boot.efi" \
+		"$uefi/jos-hv.efi=EFI/FREEBSD/LOADER.EFI" \
+		"$mac/.VolumeIcon.icns=.VolumeIcon.icns" \
+		"$mac/$cs/.disk_label=$cs/.disk_label" \
+		"$mac/$cs/.disk_label_2x=$cs/.disk_label_2x" \
+		"$mac/$cs/.disk_label.contentDetails=$cs/.disk_label.contentDetails" \
+		"$mac/$cs/SystemVersion.plist=$cs/SystemVersion.plist"
+	mdir -i "$out/mac.img" ::/EFI/BOOT >/dev/null 2>&1 && \
+		{ echo "mac: the image must not have the PC fallback"; exit 1; }
+	mdir -a -i "$out/mac.img" "::/$cs"
+	# OVMF has no Startup Manager: its only boot entry is the bare file
+	# path, as the blessed file is to a Mac. The countdown then boots the
+	# default entry, LOADER.EFI.
+	vars="$out/mac-vars.fd"
+	cp "$vars_template" "$vars"
+	python3 "$here/tools/ovmf-boot-entry.py" "$vars" JuanitOS "/$cs/boot.efi"
+	run mac 40 -nic none -drive format=raw,file="$out/mac.img" \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04
+	grep -q 'starting Boot0000 "JuanitOS" from .System.Library.CoreServices.boot.efi' "$log" || \
+		{ echo "mac: the firmware did not start the blessed path"; exit 1; }
+	[ "$qemu_status" -eq 33 ] || { echo "mac: kernel reported failure (qemu exit $qemu_status)"; exit 1; }
+	grep -q 'guest> Hello from a real-mode guest' "$log" || \
+		{ echo "mac: the guest did not run"; exit 1; }
+	echo "mac: CoreServices/boot.efi (jos-boot) chain-loaded EFI/FREEBSD/LOADER.EFI" ;;
 hv-linux|hv-linux-shot|hv-linux-smp)
 	mode=$1
 	[ -w /dev/kvm ] || { echo "$mode needs KVM (/dev/kvm)"; exit 1; }
@@ -281,5 +316,5 @@ hv-linux|hv-linux-shot|hv-linux-smp)
 		{ echo "hv-linux: Linux did not reach userspace"; exit 1; }
 	echo "hv-linux: Linux booted to userspace and halted" ;;
 *)
-	sed -n 2,25p "$0"; exit 2 ;;
+	sed -n 2,27p "$0"; exit 2 ;;
 esac
