@@ -5,11 +5,11 @@
 //! ```text
 //! cargo xtask ci                  everything CI runs, in order
 //! cargo xtask security-audit      cargo-audit + cargo-deny (deny.toml), all workspaces
-//! cargo xtask fmt [--fix]         rustfmt, all three workspaces; clang-format on the C sources
+//! cargo xtask fmt [--fix]         rustfmt, all workspaces; clang-format on the C sources
 //! cargo xtask lint                SPDX tags; no allow(dead_code); shellcheck; clippy -D warnings: host, FreeBSD, UEFI, kernel; clang-tidy on the C sources
-//! cargo xtask test                tests: workspace + jos-boot lib on the host
+//! cargo xtask test                tests: workspace + jos-boot and jos-hv libs on the host
 //! cargo xtask coverage [--ratchet] [--html]
-//!                                 line coverage per crate, gated by coverage.toml
+//!                                 coverage of the workspace and UEFI libs, gated by coverage.toml
 //! cargo xtask screenshots         regenerate docs/images (installer, splash)
 //! ```
 //!
@@ -106,7 +106,9 @@ cargo xtask <task> [options] [-- <cargo args>]
                          C sources with the FreeBSD kernel headers
   test                   workspace tests + the jos-boot and jos-hv library tests on the host
   coverage [--ratchet] [--html]
-                         line coverage per crate, checked against coverage.toml;
+                         line, function and region coverage per file (the workspace
+                         and the jos-boot and jos-hv libraries), checked against
+                         coverage.toml;
                          --ratchet raises the floors to the measured values
   screenshots            regenerate docs/images (installer pages, boot card)
 ";
@@ -154,8 +156,8 @@ fn rel(ctx: &Ctx, dir: &Path) -> String {
     }
 }
 
-/// The three workspaces, each with its own Cargo.lock: the host one and
-/// the standalone UEFI ones.
+/// The workspaces, each with its own Cargo.lock: the host one and the
+/// standalone UEFI ones.
 fn workspaces(ctx: &Ctx) -> Vec<PathBuf> {
     std::iter::once(ctx.root.clone())
         .chain(UEFI_CRATES.iter().map(|dir| ctx.root.join(dir)))
@@ -222,11 +224,9 @@ fn ci(ctx: &Ctx) -> anyhow::Result<()> {
     lint(ctx)?;
 
     println!("🔍 Running tests and coverage...");
-    // The coverage run is the test run (once, instrumented).
+    // The coverage run is the test run (once, instrumented), the UEFI
+    // crates' libraries included.
     coverage(ctx, false, false)?;
-
-    println!("🔍 Testing the UEFI crates' libraries...");
-    uefi_lib_tests(ctx)?;
 
     if has_target(UEFI) {
         println!("🔍 Building UEFI crates...");
@@ -412,10 +412,23 @@ fn coverage(ctx: &Ctx, ratchet: bool, html: bool) -> anyhow::Result<()> {
 
     let summary = std::fs::read_to_string(&summary_path)
         .with_context(|| format!("reading {}", summary_path.display()))?;
-    let per_crate = coverage::parse_summary(&summary, &ctx.root)?;
+    let mut per_crate = coverage::parse_summary(&summary, &ctx.root)?;
     if per_crate.is_empty() {
         bail!("{} has no workspace sources", summary_path.display());
     }
+    // The UEFI crates' libraries, tested on the host: same gate, same
+    // coverage.toml, their lcov appended to the workspace's.
+    let mut lcov = std::fs::read_to_string(&lcov_path)?;
+    for dir in UEFI_LIB_TESTED {
+        let (name, summary, lcov_part) = uefi_lib_coverage(ctx, dir, &out_dir, html)?;
+        coverage::merge(
+            &mut per_crate,
+            coverage::parse_summary(&summary, &ctx.root)?,
+            &name,
+        )?;
+        lcov.push_str(&lcov_part);
+    }
+    std::fs::write(&lcov_path, lcov)?;
     let floors_path = ctx.root.join("coverage.toml");
     let mut floors = match std::fs::read_to_string(&floors_path) {
         Ok(text) => coverage::Floors::parse(&text).context("parsing coverage.toml")?,
@@ -444,6 +457,51 @@ fn coverage(ctx: &Ctx, ratchet: bool, html: bool) -> anyhow::Result<()> {
     }
     println!("coverage gate: OK (raise the floors with `cargo xtask coverage --ratchet`)");
     Ok(())
+}
+
+/// Run a UEFI crate's library tests on the host under llvm-cov: its
+/// name, JSON summary and lcov report.
+fn uefi_lib_coverage(
+    ctx: &Ctx,
+    dir: &str,
+    out_dir: &Path,
+    html: bool,
+) -> anyhow::Result<(String, String, String)> {
+    let name = dir.rsplit('/').next().unwrap_or(dir).to_string();
+    let crate_dir = ctx.root.join(dir);
+    let summary_path = out_dir.join(format!("{name}.json"));
+    let summary_s = summary_path.to_string_lossy().into_owned();
+    let lcov_path = out_dir.join(format!("{name}.lcov.info"));
+    let lcov_s = lcov_path.to_string_lossy().into_owned();
+    let target = ["--target", host_target()];
+    cargo(ctx, &crate_dir, &["llvm-cov", "clean", "--workspace"])?;
+    cargo(
+        ctx,
+        &crate_dir,
+        &[&["llvm-cov", "--lib", "--no-report"][..], &target].concat(),
+    )?;
+    let report = [&["llvm-cov", "report"][..], &target].concat();
+    cargo(
+        ctx,
+        &crate_dir,
+        &[&report[..], &["--lcov", "--output-path", &lcov_s]].concat(),
+    )?;
+    cargo(
+        ctx,
+        &crate_dir,
+        &[
+            &report[..],
+            &["--json", "--summary-only", "--output-path", &summary_s],
+        ]
+        .concat(),
+    )?;
+    if html {
+        cargo(ctx, &crate_dir, &[&report[..], &["--html"]].concat())?;
+        println!("HTML report: {dir}/target/llvm-cov/html/index.html");
+    }
+    let read =
+        |p: &Path| std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()));
+    Ok((name, read(&summary_path)?, read(&lcov_path)?))
 }
 
 fn screenshots(ctx: &Ctx) -> anyhow::Result<()> {

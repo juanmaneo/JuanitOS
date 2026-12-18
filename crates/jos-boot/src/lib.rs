@@ -377,6 +377,10 @@ mod tests {
         }
         assert_eq!(console_mode_for(HEADLESS_ARGS), ConsoleMode::Text);
         assert_eq!(console_mode_for(""), ConsoleMode::Text);
+        assert_eq!(
+            console_mode_for("-m console=nullconsole"),
+            ConsoleMode::Graphics
+        );
     }
 
     #[test]
@@ -448,6 +452,7 @@ mod tests {
         m.on_key(Key::Down);
         assert_eq!(m.on_key(Key::Escape), MenuOutcome::Choose(VERBOSE_ENTRY));
         assert_eq!(MenuState::with_default(99), MenuState::new());
+        assert_eq!(MenuState::default(), MenuState::new());
     }
 
     #[test]

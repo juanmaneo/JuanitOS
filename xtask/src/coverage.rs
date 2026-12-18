@@ -121,6 +121,23 @@ pub fn parse_summary(json: &str, root: &Path) -> anyhow::Result<BTreeMap<String,
     Ok(per_crate)
 }
 
+/// Add crate `name` from the measurement of a standalone workspace (a
+/// UEFI crate's host-tested library) to the workspace's. Only `name` is
+/// taken: its path dependencies are measured by their own tests.
+pub fn merge(
+    per_crate: &mut BTreeMap<String, Crate>,
+    mut other: BTreeMap<String, Crate>,
+    name: &str,
+) -> anyhow::Result<()> {
+    let Some(c) = other.remove(name) else {
+        anyhow::bail!("the coverage report of {name} has none of its sources");
+    };
+    if per_crate.insert(name.to_string(), c).is_some() {
+        anyhow::bail!("{name} was measured twice");
+    }
+    Ok(())
+}
+
 pub fn total(per_crate: &BTreeMap<String, Crate>) -> Metrics {
     let mut t = Metrics::default();
     for c in per_crate.values() {
@@ -437,6 +454,59 @@ mod tests {
         ] {
             assert!(Floors::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn standalone_crates_are_merged() {
+        let mut m = measured();
+        let hv = format!(
+            r#"{{"data":[{{"files":[{},{}]}}]}}"#,
+            file(
+                "/home/u/JuanitOS/crates/jos-hv/src/walk.rs",
+                (10, 9),
+                (1, 1),
+                (20, 18)
+            ),
+            file(
+                "/home/u/JuanitOS/crates/jos-gfx/src/font.rs",
+                (100, 1),
+                (10, 1),
+                (200, 1)
+            ),
+        );
+        let root = Path::new("/home/u/JuanitOS");
+        merge(&mut m, parse_summary(&hv, root).unwrap(), "jos-hv").unwrap();
+        assert_eq!(
+            m["jos-hv"].files.keys().collect::<Vec<_>>(),
+            ["crates/jos-hv/src/walk.rs"]
+        );
+        assert_eq!(m["jos-gfx"].total.lines.hit, 140, "dependency left out");
+        let (rows, ok) = check(&m, &Floors::default());
+        assert!(!ok);
+        assert!(rows.iter().any(|r| r.name == "jos-hv" && !r.passes()));
+        // Ratcheting keeps the merged crate's allowances.
+        let mut f = Floors::default();
+        f.files.insert(
+            "crates/jos-hv/src/walk.rs".into(),
+            Allowed {
+                lines: 5,
+                functions: 0,
+                regions: 5,
+            },
+        );
+        f.ratchet(&m);
+        assert_eq!(
+            f.allowed("crates/jos-hv/src/walk.rs"),
+            Allowed {
+                lines: 1,
+                functions: 0,
+                regions: 2
+            }
+        );
+        let again = parse_summary(&hv, root).unwrap();
+        assert!(merge(&mut m, again, "jos-hv").is_err(), "twice");
+        let again = parse_summary(&hv, root).unwrap();
+        assert!(merge(&mut m, again, "jos-boot").is_err(), "absent");
     }
 
     #[test]
