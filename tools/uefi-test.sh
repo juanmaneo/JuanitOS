@@ -26,9 +26,15 @@
 #   tools/uefi-test.sh hv-linux-smp [K]  # same on 4 CPUs: four Linux VMs at once
 #   tools/uefi-test.sh hv-linux-shadow [K] # hv-linux with shadow paging (-cpu host,-npt)
 #   tools/uefi-test.sh hv-linux-sched [K] # four Linux VMs sharing 2 CPUs
+#   tools/uefi-test.sh hv-linux-disk [K] # same with an ext4 image (mke2fs) as the VM's
+#                                      # virtio disk, /dev/vda: read, write, read back
+#   tools/uefi-test.sh hv-linux-net [K]  # RUN_SMP (2, even) Linux VMs ping each other over
+#                                      # virtio-net through jos-hv's switch (UDP)
 #   tools/uefi-test.sh boot-hv         # jos-boot's menu -> "Hypervisor kernel" -> jos-hv
 #   tools/uefi-test.sh mac             # the Intel Mac ESP layout (docs/mac.md): jos-boot only
 #                                      # at System/Library/CoreServices/boot.efi, no BOOTX64
+#   tools/uefi-test.sh hv-freebsd [K]  # jos-hv boots FreeBSD kernel K (default: the release's,
+#                                      # from tools/fetch-freebsd.sh kernel), bhyveload-style
 #   tools/uefi-test.sh build           # just (re)build the .efi files and images
 #
 # Everything lands in $JOS_WORK/uefi-test/ (JOS_WORK defaults to
@@ -84,6 +90,30 @@ fat_image() {
 		done
 		mcopy -i "$img" -o "$src" "::$dst"
 	done
+}
+
+# linux_modules <kernel> <dir>: the host's modules for virtio-mmio and
+# virtio-net matching <kernel> (by the version in its header), with what
+# they need, into <dir> as <nn>-<name>, in load order. Distribution
+# kernels build both as modules; a kernel with them built in needs none.
+linux_modules() {
+	command -v file >/dev/null || return 0
+	version=$(file -b "$1" | sed -n 's/.*version \([^ ]*\).*/\1/p')
+	mods=/lib/modules/$version
+	[ -n "$version" ] && [ -f "$mods/modules.dep" ] || return 0
+	mkdir -p "$2"
+	for m in virtio_mmio virtio_net; do
+		line=$(grep -E "/$m\.ko(\.[a-z]+)?:" "$mods/modules.dep") || continue
+		# Dependencies are listed last-loaded first.
+		echo "${line#*:}" | tr ' ' '\n' | sed '/^$/d' | tac
+		echo "${line%%:*}"
+	done | awk '!seen[$0]++' | {
+		n=0
+		while read -r path; do
+			n=$((n + 1))
+			cp "$mods/$path" "$2/$(printf %02d $n)-$(basename "$path")"
+		done
+	}
 }
 
 # monitor <command>: one command to the running QEMU's monitor.
@@ -341,7 +371,7 @@ mac)
 	grep -q 'guest> Hello from a real-mode guest' "$log" || \
 		{ echo "mac: the guest did not run"; exit 1; }
 	echo "mac: CoreServices/boot.efi (jos-boot) chain-loaded EFI/FREEBSD/LOADER.EFI" ;;
-hv-linux|hv-linux-shot|hv-linux-smp|hv-linux-shadow|hv-linux-sched)
+hv-linux|hv-linux-shot|hv-linux-smp|hv-linux-shadow|hv-linux-sched|hv-linux-disk|hv-linux-net)
 	mode=$1
 	[ -w /dev/kvm ] || { echo "$mode needs KVM (/dev/kvm)"; exit 1; }
 	[ -f "$uefi/jos-hv.efi" ] || build
@@ -351,23 +381,38 @@ hv-linux|hv-linux-shot|hv-linux-smp|hv-linux-shadow|hv-linux-sched)
 	command -v musl-gcc >/dev/null || { echo "$mode: needs musl-gcc for /init"; exit 1; }
 	root="$out/hv-linux-root"
 	rm -rf "$root"
-	mkdir -p "$root/dev"
+	mkdir -p "$root/dev" "$root/proc"
 	musl-gcc -static -Os -s -o "$root/init" "$here/tools/hv-linux/init.c"
+	linux_modules "$kernel" "$root/modules"
 	(cd "$root" && find . | cpio -o -H newc -R 0:0 --quiet | gzip -9) > "$out/INITRD"
 	# The kernel's informational messages show which timers and
 	# interrupt controllers it found (one VM's: four would crowd the
 	# serial line).
 	verbose=loglevel=7
 	case $mode in hv-linux-smp|hv-linux-sched) verbose= ;; esac
-	echo "$verbose" > "$out/CMDLINE"
-	fat_image "$out/hv-linux.img" 64 \
-		"$uefi/jos-hv.efi=EFI/BOOT/BOOTX64.EFI" \
+	set -- "$uefi/jos-hv.efi=EFI/BOOT/BOOTX64.EFI" \
 		"$kernel=EFI/JUANITOS/GUEST/VMLINUZ" \
 		"$out/INITRD=EFI/JUANITOS/GUEST/INITRD" \
 		"$out/CMDLINE=EFI/JUANITOS/GUEST/CMDLINE"
+	if [ "$mode" = hv-linux-disk ] || [ "$mode" = hv-linux-net ]; then
+		PATH=$PATH:/sbin:/usr/sbin
+		command -v mke2fs >/dev/null || { echo "$mode: needs mke2fs (e2fsprogs) for the disk"; exit 1; }
+		rm -rf "$out/disk-root" "$out/DISK"
+		mkdir -p "$out/disk-root"
+		echo 'JuanitOS virtio-blk test disk' > "$out/disk-root/signature"
+		mke2fs -q -t ext4 -L josdisk -d "$out/disk-root" "$out/DISK" 16M
+		set -- "$@" "$out/DISK=EFI/JUANITOS/GUEST/DISK"
+	fi
+	if [ "$mode" = hv-linux-net ]; then
+		verbose=jostest=net
+	fi
 	if [ "$mode" = hv-linux-sched ]; then
 		printf 'vms 4\n' > "$out/VMS"
-		mcopy -i "$out/hv-linux.img" -o "$out/VMS" ::EFI/JUANITOS/VMS
+		set -- "$@" "$out/VMS=EFI/JUANITOS/VMS"
+	fi
+	echo "$verbose" > "$out/CMDLINE"
+	fat_image "$out/hv-linux.img" 64 "$@"
+	if [ "$mode" = hv-linux-sched ]; then
 		RUN_SMP=2 RUN_MEM=2048 run hv-linux-sched 180 -drive format=raw,file="$out/hv-linux.img" \
 			-device isa-debug-exit,iobase=0xf4,iosize=0x04
 		[ "$qemu_status" -eq 33 ] || { echo "hv-linux-sched: kernel reported failure (qemu exit $qemu_status)"; exit 1; }
@@ -402,6 +447,34 @@ hv-linux|hv-linux-shot|hv-linux-smp|hv-linux-shadow|hv-linux-sched)
 		echo "hv-linux-smp: four Linux VMs on four CPUs booted to userspace and halted"
 		exit 0
 	fi
+	if [ "$mode" = hv-linux-disk ]; then
+		RUN_MEM=1024 run hv-linux-disk 120 -drive format=raw,file="$out/hv-linux.img" \
+			-device isa-debug-exit,iobase=0xf4,iosize=0x04
+		[ "$qemu_status" -eq 33 ] || { echo "$mode: kernel reported failure (qemu exit $qemu_status)"; exit 1; }
+		for want in 'guest> Hello over virtio-console (hvc0)' \
+			'guest> vda: 16384 KiB, superblock magic 0xef53, label "josdisk"' \
+			'guest> vda: /signature: JuanitOS virtio-blk test disk' \
+			'guest> vda: wrote, flushed, remounted and read back: written through virtio-blk'; do
+			grep -qF "$want" "$log" || { echo "$mode: missing: $want"; exit 1; }
+		done
+		# Found in the DSDT, interrupting on level-triggered I/O APIC lines.
+		grep -q 'guest> *16: *[1-9][0-9]* *IO-APIC *16-fasteoi *virtio0' "$log" || \
+			{ echo "$mode: no virtio interrupts on I/O APIC line 16"; exit 1; }
+		echo "$mode: Linux used its virtio disk (ext4 read, write, read back) and hvc0"
+		exit 0
+	fi
+	if [ "$mode" = hv-linux-net ]; then
+		vms=${RUN_SMP:-2}
+		[ $((vms % 2)) -eq 0 ] || { echo "$mode: RUN_SMP must be even (the VMs ping in pairs)"; exit 1; }
+		RUN_SMP=$vms RUN_MEM=${RUN_MEM:-$((512 * vms))} run hv-linux-net 120 \
+			-drive format=raw,file="$out/hv-linux.img" \
+			-device isa-debug-exit,iobase=0xf4,iosize=0x04
+		[ "$qemu_status" -eq 33 ] || { echo "$mode: kernel reported failure (qemu exit $qemu_status)"; exit 1; }
+		pongs=$(grep -c '^vm[0-9]*> eth0: pong from ' "$log" || true)
+		[ "$pongs" -eq "$vms" ] || { echo "$mode: $pongs of $vms VMs got an answer"; exit 1; }
+		echo "$mode: $vms Linux VMs pinged each other over virtio-net"
+		exit 0
+	fi
 	if [ "$mode" = hv-linux-shadow ]; then
 		RUN_CPU=host,-npt RUN_MEM=1024 run hv-linux-shadow 180 -drive format=raw,file="$out/hv-linux.img" \
 			-device isa-debug-exit,iobase=0xf4,iosize=0x04
@@ -424,6 +497,36 @@ hv-linux|hv-linux-shot|hv-linux-smp|hv-linux-shadow|hv-linux-sched)
 		grep -q "guest> .*$found" "$log" || { echo "$mode: no '$found' in the kernel log"; exit 1; }
 	done
 	echo "$mode: Linux booted to userspace on its APICs and halted" ;;
+hv-freebsd)
+	[ -w /dev/kvm ] || { echo "hv-freebsd needs KVM (/dev/kvm)"; exit 1; }
+	[ -f "$uefi/jos-hv.efi" ] || build
+	kernel=${2:-$work/freebsd/boot/kernel/kernel}
+	[ -f "$kernel" ] || "$here/tools/fetch-freebsd.sh" kernel
+	# The root file system: /rescue, and an /etc/rc that powers off.
+	"$here/tools/hv-freebsd-root.sh" "$out/hv-freebsd-root.iso"
+	# The kernel environment, as /boot/loader.conf would set it.
+	conf="$out/LOADER.CONF"
+	printf '%s\n' 'boot_verbose="YES"' 'kern.panic_reboot_wait_time="0"' > "$conf"
+	fat_image "$out/hv-freebsd.img" 96 \
+		"$uefi/jos-hv.efi=EFI/BOOT/BOOTX64.EFI" \
+		"$kernel=EFI/JUANITOS/GUEST/KERNEL" \
+		"$conf=EFI/JUANITOS/GUEST/LOADER.CONF" \
+		"$out/hv-freebsd-root.iso=EFI/JUANITOS/GUEST/MFSROOT"
+	echo "hv-freebsd: $kernel"
+	RUN_MEM=1024 run hv-freebsd 90 -drive format=raw,file="$out/hv-freebsd.img" \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04
+	# Milestones, in boot order: the kernel's first words, its view of
+	# the CPU and memory, the APICs and timers from ACPI, the root file
+	# system, userland (/etc/rc), and the ACPI power-off.
+	for want in 'guest> Copyright (c) 1992-' 'guest> CPU: ' 'guest> real memory  = ' \
+		'guest> ioapic0 <Version 1.1> irqs 0-23' 'guest> Timecounter "ACPI-fast"' \
+		'guest> Trying to mount root from cd9660:/dev/md0' \
+		'guest> JuanitOS: FreeBSD userland is up' 'guest: powered off after'; do
+		grep -qF "$want" "$log" || { echo "hv-freebsd: no '$want' on the console"; exit 1; }
+	done
+	[ "$qemu_status" -eq 33 ] || { echo "hv-freebsd: jos-hv reported failure (qemu exit $qemu_status)"; exit 1; }
+	grep '^guest> JuanitOS: ' "$log"
+	echo "hv-freebsd: FreeBSD booted to userland and powered off" ;;
 *)
-	sed -n 2,32p "$0"; exit 2 ;;
+	sed -n 2,38p "$0"; exit 2 ;;
 esac
