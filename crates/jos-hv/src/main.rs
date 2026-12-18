@@ -560,9 +560,9 @@ fn run() -> bool {
     ok
 }
 
-/// Print how a VM ended; `true` if its guest halted. Its last state and
-/// exits follow if `detail` or if it did not halt (on several VMs, that
-/// is all the screen has room for).
+/// Print how a VM ended; `true` if its guest halted or powered off. Its
+/// last state and exits follow if `detail` or if it failed (on
+/// several VMs, that is all the screen has room for).
 fn summarize(report: &Report, tsc_hz: u64, detail: bool) -> bool {
     let Report {
         label,
@@ -576,6 +576,13 @@ fn summarize(report: &Report, tsc_hz: u64, detail: bool) -> bool {
         Outcome::Halted => {
             println!(
                 "{label}: halted after {exits} exits ({} ms).",
+                cycles * 1000 / tsc_hz.max(1)
+            );
+            true
+        }
+        Outcome::PoweredOff => {
+            println!(
+                "{label}: powered off after {exits} exits ({} ms).",
                 cycles * 1000 / tsc_hz.max(1)
             );
             true

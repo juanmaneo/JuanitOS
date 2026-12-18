@@ -2,8 +2,9 @@
 //! What a guest asks of the processor: CPUID leaves, MSR reads and writes
 //! (and where their intercept bits sit in the vendors' bitmaps), EFER,
 //! CR0, PAT and XCR0 loads. The guest never sees the virtualisation
-//! extensions, never sets an EFER bit it may not, and every MSR's
-//! intercept bit is inside its bitmap.
+//! extensions nor x2APIC, always sees the emulated xAPIC and its
+//! TSC-deadline timer, never sets an EFER bit it may not, and every
+//! MSR's intercept bit is inside its bitmap.
 
 #![no_main]
 
@@ -52,7 +53,9 @@ fuzz_target!(|ops: Vec<Op>| {
                     1 => {
                         assert_eq!(g.ecx & (1 << 5), 0, "VMX");
                         assert_ne!(g.ecx & (1 << 31), 0, "hypervisor");
-                        assert_eq!(g.edx & (1 << 9), 0, "APIC");
+                        assert_ne!(g.edx & (1 << 9), 0, "APIC");
+                        assert_ne!(g.ecx & (1 << 24), 0, "TSC deadline");
+                        assert_eq!(g.ecx & (1 << 21), 0, "x2APIC");
                         assert_eq!(g.ebx >> 16 & 0xff, 1, "one logical processor");
                     }
                     0x8000_0001 => assert_eq!(g.ecx & (1 << 2), 0, "SVM"),

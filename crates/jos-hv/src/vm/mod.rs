@@ -6,8 +6,8 @@
 //!
 //! The exits are few and the same on both vendors: `cpuid` (answered
 //! from [`jos_hv::cpuid`]), `in`/`out` (the platform's devices),
-//! `rdmsr`/`wrmsr` (the vendor state first, then
-//! [`jos_hv::msr::VirtualMsrs`]), `hlt`, accesses to physical addresses
+//! `rdmsr`/`wrmsr` (the vendor state first, then the platform's local
+//! APIC, then [`jos_hv::msr::VirtualMsrs`]), `hlt`, accesses to physical addresses
 //! that are not RAM (the instruction is fetched through the guest's page
 //! tables, decoded by [`jos_hv::mmio`] and emulated against the
 //! platform), and the host interrupts that end a run. Mode switches (CR0,
@@ -15,7 +15,7 @@
 //! with its state printed.
 //!
 //! Time is the host's TSC. Before every entry the platform catches up
-//! with it, the interrupt its PIC raises is injected (or, if the guest
+//! with it, the interrupt its controllers raise is injected (or, if the guest
 //! cannot take it yet, an exit is asked for when it can), and the host
 //! timer is armed for the platform's next event so the guest comes back
 //! in time for it. A `hlt` with interrupts enabled sleeps until then.
@@ -31,7 +31,7 @@ use jos_hv::cpuid::{guest_view, Regs};
 use jos_hv::decode::IoAccess;
 use jos_hv::layout::{self, PAGE, PAGE_2M};
 use jos_hv::mmio::{self, Access};
-use jos_hv::msr::VirtualMsrs;
+use jos_hv::msr::{Answer, VirtualMsrs};
 use jos_hv::platform::{Effect, Platform};
 use jos_hv::stats::ExitStats;
 use jos_hv::walk::{self, GuestPhys, Paging};
@@ -333,6 +333,8 @@ pub enum Outcome {
     Halted,
     /// The guest reset its machine (keyboard controller or port 0xCF9).
     Reset,
+    /// The guest turned its machine off (ACPI S5).
+    PoweredOff,
     TripleFault,
     /// An exit this kernel cannot service (the reason is in the log).
     Stopped(String),
@@ -420,7 +422,7 @@ fn handle_mmio(
             dst_size,
             sign,
         } => {
-            let value = platform.mmio_read(gpa, size);
+            let value = platform.mmio_read(gpa, size, cpu::rdtsc());
             let full = read_gpr(vcpu, dst.index);
             write_gpr(
                 vcpu,
@@ -430,9 +432,9 @@ fn handle_mmio(
         }
         Access::WriteReg { src, size } => {
             let value = mmio::reg_value(read_gpr(vcpu, src.index), src, size);
-            platform.mmio_write(gpa, size, value);
+            platform.mmio_write(gpa, size, value, cpu::rdtsc());
         }
-        Access::WriteImm { value, size } => platform.mmio_write(gpa, size, value),
+        Access::WriteImm { value, size } => platform.mmio_write(gpa, size, value, cpu::rdtsc()),
     }
     vcpu.advance(u64::from(insn.len))
 }
@@ -477,6 +479,7 @@ pub fn run_guest(
                 .and_then(|()| wait_for_interrupt(platform, &mut timer)),
             ExitKind::Io(io) => match handle_io(vcpu.regs(), io, platform) {
                 Ok(Effect::Reset) => break Outcome::Reset,
+                Ok(Effect::PowerOff) => break Outcome::PoweredOff,
                 Ok(Effect::Line(line)) => {
                     println!("{label}> {line}");
                     vcpu.skip_instruction()
@@ -484,7 +487,7 @@ pub fn run_guest(
                 Ok(Effect::None) => vcpu.skip_instruction(),
                 Err(e) => Err(e),
             },
-            ExitKind::Msr { write } => handle_msr(vcpu, write, &mut msrs),
+            ExitKind::Msr { write } => handle_msr(vcpu, write, &mut msrs, platform),
             ExitKind::Mmio { gpa } => handle_mmio(vcpu, gpa, memory, platform),
             ExitKind::Interrupt => {
                 // Let the host take it: the IDT acknowledges and counts it.
@@ -518,20 +521,34 @@ pub fn run_guest(
 }
 
 /// `rdmsr`/`wrmsr`: the MSR number is in ecx, the value in edx:eax.
-fn handle_msr(vcpu: &mut dyn Vcpu, write: bool, msrs: &mut VirtualMsrs) -> Result<(), String> {
+fn handle_msr(
+    vcpu: &mut dyn Vcpu,
+    write: bool,
+    msrs: &mut VirtualMsrs,
+    platform: &mut Platform,
+) -> Result<(), String> {
     let regs = vcpu.regs();
     let msr = regs.rcx as u32;
     let value = (regs.rdx << 32) | (regs.rax & 0xffff_ffff);
+    let write = write.then_some(value);
 
-    let read = match vcpu.msr(msr, write.then_some(value))? {
-        MsrAccess::Read(v) => Some(v),
-        MsrAccess::Written => None,
-        MsrAccess::Fault => return vcpu.inject_exception(GP, Some(0)),
-        MsrAccess::NotMine if write => {
-            msrs.write(msr, value);
-            None
-        }
-        MsrAccess::NotMine => Some(msrs.read(msr, cpu::rdtsc())),
+    let answer = match vcpu.msr(msr, write)? {
+        MsrAccess::Read(v) => Answer::Read(v),
+        MsrAccess::Written => Answer::Written,
+        MsrAccess::Fault => Answer::Fault,
+        MsrAccess::NotMine => platform.msr(msr, write, cpu::rdtsc()),
+    };
+    let read = match answer {
+        Answer::Read(v) => Some(v),
+        Answer::Written => None,
+        Answer::Fault => return vcpu.inject_exception(GP, Some(0)),
+        Answer::NotMine => match write {
+            Some(value) => {
+                msrs.write(msr, value);
+                None
+            }
+            None => Some(msrs.read(msr, cpu::rdtsc())),
+        },
     };
     if let Some(v) = read {
         let regs = vcpu.regs();

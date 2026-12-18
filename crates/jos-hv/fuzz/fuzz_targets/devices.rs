@@ -160,9 +160,9 @@ fuzz_target!(|input: Input| {
                 assert_eq!(pc.acknowledge().is_some(), pending);
             }
             Op::MmioRead { gpa, size } => {
-                assert!(pc.mmio_read(*gpa, *size) <= mask(*size));
+                assert!(pc.mmio_read(*gpa, *size, tsc) <= mask(*size));
             }
-            Op::MmioWrite { gpa, size, value } => pc.mmio_write(*gpa, *size, *value),
+            Op::MmioWrite { gpa, size, value } => pc.mmio_write(*gpa, *size, *value, tsc),
             Op::Flush => {
                 if let Some(l) = pc.flush_console() {
                     line(&l);

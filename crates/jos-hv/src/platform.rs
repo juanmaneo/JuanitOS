@@ -4,7 +4,7 @@
 //!
 //! | ports          | device                                            |
 //! |----------------|---------------------------------------------------|
-//! | 0x20-21, A0-A1 | [`crate::pic`]: the 8259 pair                     |
+//! | 0x20-21, A0-A1 | [`crate::pic`]: the 8259 pair (in [`Interrupts`])  |
 //! | 0x40-0x43      | [`crate::pit`]: the 8254 timer                    |
 //! | 0x61           | port B: PIT channel 2 gate and output, refresh    |
 //! | 0x64           | keyboard controller: only its reset command       |
@@ -14,18 +14,26 @@
 //! | 0x4D0-0x4D1    | ELCR: every ISA interrupt edge-triggered          |
 //! | 0xCF8, 0xCFC   | PCI configuration: a bus with no device on it     |
 //! | 0xCF9          | reset control                                     |
+//! | 0x600-0x60B    | [`crate::pm`]: ACPI PM1 registers and PM timer    |
+//!
+//! In device memory, the local APIC (0xFEE00000) and the I/O APIC
+//! (0xFEC00000) of [`Interrupts`], which also owns the 8259s: devices
+//! raise their numbered interrupt line there, and it routes the line to
+//! whichever controller the guest uses.
 //!
 //! Every other port is an empty ISA bus: reads are all ones, writes
 //! vanish (port 0x80, the POST-code and delay port, among them). The
-//! same goes for physical memory above RAM: no device is mapped there,
-//! so a probe (say, of a chipset register the kernel knows from real
-//! hardware) reads all ones, which drivers take for "nothing here".
+//! same goes for the rest of physical memory above RAM: a probe (say, of
+//! a chipset register the kernel knows from real hardware) reads all
+//! ones, which drivers take for "nothing here".
 
 use alloc::string::String;
 
 use crate::guest_io::GuestConsole;
-use crate::pic::Pic;
+use crate::interrupts::Interrupts;
+use crate::msr::Answer;
 use crate::pit::{Pit, PIT_HZ};
+use crate::pm::{Pm, PM_TIMER_HZ};
 use crate::rtc::{DateTime, Rtc};
 use crate::uart::Uart;
 
@@ -46,6 +54,8 @@ pub enum Effect {
     Line(String),
     /// The guest reset the machine.
     Reset,
+    /// The guest turned the machine off (ACPI S5).
+    PowerOff,
 }
 
 /// The TSC as the platform's clock.
@@ -62,11 +72,22 @@ impl Clock {
         u128::from(tsc.saturating_sub(self.start))
     }
 
-    /// PIT ticks at `tsc`. A clock without a frequency stands still.
-    pub fn pit_ticks(&self, tsc: u64) -> u64 {
-        (self.since(tsc) * u128::from(PIT_HZ))
+    /// Ticks of a `rate` Hz counter at `tsc`. A clock without a frequency
+    /// stands still.
+    fn ticks(&self, tsc: u64, rate: u64) -> u64 {
+        (self.since(tsc) * u128::from(rate))
             .checked_div(u128::from(self.hz))
             .unwrap_or(0) as u64
+    }
+
+    /// PIT ticks at `tsc`.
+    pub fn pit_ticks(&self, tsc: u64) -> u64 {
+        self.ticks(tsc, PIT_HZ)
+    }
+
+    /// ACPI PM timer ticks at `tsc`.
+    pub fn pm_ticks(&self, tsc: u64) -> u64 {
+        self.ticks(tsc, PM_TIMER_HZ)
     }
 
     /// Whole seconds at `tsc`.
@@ -87,7 +108,8 @@ impl Clock {
 #[derive(Debug, Clone)]
 pub struct Platform {
     clock: Clock,
-    pic: Pic,
+    irqs: Interrupts,
+    pm: Pm,
     pit: Pit,
     rtc: Rtc,
     uart: Uart,
@@ -103,7 +125,8 @@ impl Platform {
     pub fn new(clock: Clock, now: DateTime) -> Self {
         Platform {
             clock,
-            pic: Pic::new(),
+            irqs: Interrupts::new(clock.hz),
+            pm: Pm::new(),
             pit: Pit::new(),
             rtc: Rtc::new(now),
             uart: Uart::new(),
@@ -135,8 +158,9 @@ impl Platform {
     fn read_byte(&mut self, port: u16, tsc: u64) -> u8 {
         let ticks = self.clock.pit_ticks(tsc);
         match port {
-            0x20 | 0x21 | 0xa0 | 0xa1 => self.pic.read(port),
+            0x20 | 0x21 | 0xa0 | 0xa1 => self.irqs.pic_read(port),
             0x40..=0x43 => self.pit.read(port, ticks),
+            _ if Pm::claims(port) => self.pm.read(port, self.clock.pm_ticks(tsc) as u32),
             0x61 => {
                 // DRAM refresh toggles bit 4 every 15 microseconds.
                 let refresh = (ticks / 18) & 1 == 1;
@@ -180,8 +204,13 @@ impl Platform {
     fn write_byte(&mut self, port: u16, value: u8, tsc: u64) -> Effect {
         let ticks = self.clock.pit_ticks(tsc);
         match port {
-            0x20 | 0x21 | 0xa0 | 0xa1 => self.pic.write(port, value),
+            0x20 | 0x21 | 0xa0 | 0xa1 => self.irqs.pic_write(port, value),
             0x40..=0x43 => self.pit.write(port, value, ticks),
+            _ if Pm::claims(port) => {
+                if self.pm.write(port, value) {
+                    return Effect::PowerOff;
+                }
+            }
             0x61 => {
                 self.port_b = value & 0x0f;
                 self.pit.set_gate2(value & 1 != 0, ticks);
@@ -210,46 +239,62 @@ impl Platform {
 
     /// Interrupt lines that are levels follow their device.
     fn sync(&mut self) {
-        self.pic.set_irq(COM1_IRQ, self.uart.irq());
+        self.irqs.set_irq(COM1_IRQ, self.uart.irq());
     }
 
     /// Bring time-driven devices up to `tsc`: timer interrupts that are
     /// due are raised.
     pub fn update(&mut self, tsc: u64) {
         if self.pit.take_irq0(self.clock.pit_ticks(tsc)) {
-            self.pic.pulse(0);
+            self.irqs.pulse_irq(0);
         }
+        self.irqs.update(tsc);
         self.sync();
     }
 
-    /// Does the PIC want the CPU's attention?
+    /// Does an interrupt controller want the CPU's attention?
     pub fn interrupt_pending(&self) -> bool {
-        self.pic.pending()
+        self.irqs.pending()
     }
 
     /// The vector of the interrupt the CPU takes now.
     pub fn acknowledge(&mut self) -> Option<u8> {
-        let vector = self.pic.acknowledge();
+        let vector = self.irqs.acknowledge();
         self.sync();
         vector
     }
 
-    /// A load of `size` bytes from device memory at `gpa`.
-    pub fn mmio_read(&mut self, _gpa: u64, size: u8) -> u64 {
+    /// A load of `size` bytes from device memory at `gpa`, at TSC value
+    /// `tsc`.
+    pub fn mmio_read(&mut self, gpa: u64, size: u8, tsc: u64) -> u64 {
+        let value = self.irqs.mmio_read(gpa, size, tsc).unwrap_or(u64::MAX);
         match size {
-            1 => 0xff,
-            2 => 0xffff,
-            4 => 0xffff_ffff,
-            _ => u64::MAX,
+            1 => value & 0xff,
+            2 => value & 0xffff,
+            4 => value & 0xffff_ffff,
+            _ => value,
         }
     }
 
-    /// A store of `size` bytes of `value` to device memory at `gpa`.
-    pub fn mmio_write(&mut self, _gpa: u64, _size: u8, _value: u64) {}
+    /// A store of `size` bytes of `value` to device memory at `gpa`, at
+    /// TSC value `tsc`.
+    pub fn mmio_write(&mut self, gpa: u64, size: u8, value: u64, tsc: u64) {
+        self.irqs.mmio_write(gpa, size, value, tsc);
+    }
+
+    /// `rdmsr` (`write` is `None`) or `wrmsr` of a device's MSR (the
+    /// local APIC's) at TSC value `tsc`.
+    pub fn msr(&mut self, msr: u32, write: Option<u64>, tsc: u64) -> Answer {
+        self.irqs.msr(msr, write, tsc)
+    }
 
     /// The TSC value at which a device next has something to say.
     pub fn next_event(&self) -> Option<u64> {
-        self.pit.next_irq0().map(|ticks| self.clock.tsc_at(ticks))
+        let pit = self.pit.next_irq0().map(|ticks| self.clock.tsc_at(ticks));
+        match (pit, self.irqs.next_event()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// The guest's unfinished console line, at its end.
@@ -298,8 +343,10 @@ mod tests {
         let t = CLOCK.tsc_at(3977);
         assert_eq!(CLOCK.pit_ticks(t), 3977);
         assert_eq!(CLOCK.pit_ticks(t - 1), 3976);
+        assert_eq!(CLOCK.pm_ticks(1000 + 1_000_000_000), PM_TIMER_HZ);
         let zero = Clock { start: 5, hz: 0 };
         assert_eq!(zero.pit_ticks(10), 0);
+        assert_eq!(zero.pm_ticks(10), 0);
         assert_eq!(zero.seconds(10), 0);
         assert_eq!(zero.tsc_at(10), 5);
     }
@@ -413,12 +460,68 @@ mod tests {
     #[test]
     fn empty_device_memory() {
         let mut p = pc();
-        assert_eq!(p.mmio_read(0xfed8_03c0, 1), 0xff);
-        assert_eq!(p.mmio_read(0xfed8_03c0, 2), 0xffff);
-        assert_eq!(p.mmio_read(0xfed8_03c0, 4), 0xffff_ffff);
-        assert_eq!(p.mmio_read(0xfed8_03c0, 8), u64::MAX);
-        p.mmio_write(0xfed0_0000, 4, 1);
-        assert_eq!(p.mmio_read(0xfed0_0000, 4), 0xffff_ffff);
+        assert_eq!(p.mmio_read(0xfed8_03c0, 1, 0), 0xff);
+        assert_eq!(p.mmio_read(0xfed8_03c0, 2, 0), 0xffff);
+        assert_eq!(p.mmio_read(0xfed8_03c0, 4, 0), 0xffff_ffff);
+        assert_eq!(p.mmio_read(0xfed8_03c0, 8, 0), u64::MAX);
+        p.mmio_write(0xfed0_0000, 4, 1, 0);
+        assert_eq!(p.mmio_read(0xfed0_0000, 4, 0), 0xffff_ffff);
+    }
+
+    #[test]
+    fn apics_in_device_memory() {
+        let mut p = pc();
+        // The local APIC's version register, then the I/O APIC's.
+        assert_eq!(p.mmio_read(0xfee0_0030, 4, 0), 0x0005_0014);
+        assert_eq!(p.mmio_read(0xfee0_0030, 1, 0), 0x14);
+        p.mmio_write(0xfec0_0000, 4, 1, 0);
+        assert_eq!(p.mmio_read(0xfec0_0010, 4, 0), 0x0017_0011);
+        assert_eq!(p.msr(0x1b, None, 0), Answer::Read(0xfee0_0900));
+        assert_eq!(p.msr(0x10, None, 0), Answer::NotMine);
+    }
+
+    #[test]
+    fn local_apic_timer_and_serial_through_the_io_apic() {
+        let mut p = pc();
+        // The 8259 masked; the local APIC on; COM1 on vector 0x34.
+        p.write(0x21, 1, 0xff, 0);
+        assert_eq!(p.read(0x21, 1, 0), 0xff);
+        p.mmio_write(0xfee0_00f0, 4, 0x1ff, 0);
+        p.mmio_write(0xfec0_0000, 4, 0x18, 0);
+        p.mmio_write(0xfec0_0010, 4, 0x34, 0);
+        p.write(COM1 + 1, 1, 0x02, 0);
+        p.write(COM1 + 4, 1, 0x08, 0);
+        assert!(p.interrupt_pending());
+        assert_eq!(p.acknowledge(), Some(0x34));
+        p.mmio_write(0xfee0_00b0, 4, 0, 0);
+        // A one-shot timer, divide by 1 at 100 MHz: 10 ns a count.
+        p.mmio_write(0xfee0_03e0, 4, 0xb, 0);
+        p.mmio_write(0xfee0_0320, 4, 0xef, 0);
+        p.mmio_write(0xfee0_0380, 4, 100, 1000);
+        assert_eq!(p.next_event(), Some(2000));
+        // Both timers: the nearer wins.
+        p.write(0x43, 1, 0x34, 1000);
+        p.write(0x40, 1, 1, 1000);
+        p.write(0x40, 1, 0, 1000);
+        assert_eq!(p.next_event(), Some(CLOCK.tsc_at(1)));
+        p.write(0x40, 1, 0xff, 1000);
+        p.write(0x40, 1, 0xff, 1000);
+        assert_eq!(p.next_event(), Some(2000));
+        p.update(2000);
+        assert_eq!(p.acknowledge(), Some(0xef));
+    }
+
+    #[test]
+    fn acpi_power_management() {
+        let mut p = pc();
+        assert_eq!(p.read(0x604, 2, 0), 1, "SCI_EN");
+        let pm = p.read(0x608, 4, 1000 + 1_000_000_000);
+        assert_eq!(pm, PM_TIMER_HZ as u32);
+        assert_eq!(p.write(0x604, 2, 5 << 10, 0), Effect::None);
+        assert_eq!(
+            p.write(0x604, 2, (5 << 10) | (1 << 13), 0),
+            Effect::PowerOff
+        );
     }
 
     #[test]

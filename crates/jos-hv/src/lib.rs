@@ -27,6 +27,10 @@
 //!   expects: [`pic`] (8259 pair), [`pit`] (8254 timer), [`rtc`] (CMOS
 //!   clock), [`uart`] (16550 serial port), wired together on the I/O
 //!   bus by [`platform`];
+//! - the guest's modern interrupt and power plumbing: [`lapic`] (local
+//!   APIC and its timer), [`ioapic`] (I/O APIC), wired with the 8259s by
+//!   [`interrupts`] (devices raise numbered lines there) and [`pm`] (ACPI
+//!   PM registers and timer);
 //! - [`guest_io`]: the guest's serial output, line by line;
 //! - [`stats`]: counting VM exits for the summary at the end.
 //!
@@ -49,7 +53,11 @@ pub mod acpi;
 pub mod cpuid;
 pub mod ctrl;
 pub mod decode;
+
 pub mod guest_io;
+pub mod interrupts;
+pub mod ioapic;
+pub mod lapic;
 pub mod layout;
 pub mod linux;
 pub mod mmio;
@@ -57,6 +65,7 @@ pub mod msr;
 pub mod pic;
 pub mod pit;
 pub mod platform;
+pub mod pm;
 pub mod rtc;
 pub mod seg;
 pub mod stats;

@@ -10,10 +10,12 @@
 //! - **vendor state**: EFER and PAT live in the VMCB or the VMCS; the
 //!   backend handles them, with the rules of [`efer_write`],
 //!   [`cr0_write`] and [`pat_valid`];
+//! - **devices**: the local APIC's base, TSC deadline and x2APIC MSRs
+//!   belong to the guest's platform
+//!   ([`crate::interrupts::Interrupts::msr`]), which gives an [`Answer`];
 //! - **virtual** ([`VirtualMsrs`]): a few the guest expects to find (the
-//!   TSC, the APIC base, MISC_ENABLE). Everything else reads as zero and
-//!   ignores writes, and is remembered so the log can say what a guest
-//!   went looking for.
+//!   TSC, MISC_ENABLE). Everything else reads as zero and ignores writes,
+//!   and is remembered so the log can say what a guest went looking for.
 //!
 //! Also here: where an MSR's bits sit in AMD's MSR permission map and in
 //! Intel's MSR bitmap, and which XCR0 values XSETBV may load.
@@ -27,6 +29,7 @@ pub const SYSENTER_ESP: u32 = 0x175;
 pub const SYSENTER_EIP: u32 = 0x176;
 pub const MISC_ENABLE: u32 = 0x1a0;
 pub const PAT: u32 = 0x277;
+pub const TSC_DEADLINE: u32 = 0x6e0;
 pub const EFER: u32 = 0xc000_0080;
 pub const STAR: u32 = 0xc000_0081;
 pub const LSTAR: u32 = 0xc000_0082;
@@ -66,9 +69,19 @@ pub const CR0_PG: u64 = 1 << 31;
 pub const CR4_PAE: u64 = 1 << 5;
 pub const CR4_OSXSAVE: u64 = 1 << 18;
 
-/// The APIC base the guest reads: the architectural address, bootstrap
-/// processor, global enable clear (the guest has no local APIC).
-pub const APIC_BASE_VALUE: u64 = 0xfee0_0000 | (1 << 8);
+/// How a device answers an MSR access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    /// `rdmsr` reads this.
+    Read(u64),
+    /// `wrmsr` took the value.
+    Written,
+    /// The access raises a #GP.
+    Fault,
+    /// Not one of the device's MSRs.
+    NotMine,
+}
+
 /// MISC_ENABLE at reset: fast strings on, branch-trace and PEBS
 /// unavailable.
 pub const MISC_ENABLE_VALUE: u64 = 1 | (1 << 11) | (1 << 12);
@@ -101,7 +114,6 @@ impl VirtualMsrs {
     pub fn read(&mut self, msr: u32, tsc: u64) -> u64 {
         match msr {
             TSC => tsc,
-            APIC_BASE => APIC_BASE_VALUE,
             MISC_ENABLE => self.misc_enable,
             _ => {
                 self.note(msr);
@@ -110,11 +122,11 @@ impl VirtualMsrs {
         }
     }
 
-    /// `wrmsr`. The TSC and the APIC base keep their values.
+    /// `wrmsr`. The TSC keeps its value.
     pub fn write(&mut self, msr: u32, value: u64) {
         match msr {
             MISC_ENABLE => self.misc_enable = value,
-            TSC | APIC_BASE => {}
+            TSC => {}
             _ => self.note(msr),
         }
     }
@@ -226,13 +238,12 @@ mod tests {
     fn virtual_msrs() {
         let mut m = VirtualMsrs::default();
         assert_eq!(m.read(TSC, 1234), 1234);
-        assert_eq!(m.read(APIC_BASE, 0), 0xfee0_0100);
+
         assert_eq!(m.read(MISC_ENABLE, 0), MISC_ENABLE_VALUE);
         m.write(MISC_ENABLE, 1);
         assert_eq!(m.read(MISC_ENABLE, 0), 1);
         m.write(TSC, 5);
-        m.write(APIC_BASE, 0);
-        assert_eq!(m.read(APIC_BASE, 0), APIC_BASE_VALUE);
+        assert_eq!(m.read(TSC, 7), 7);
         assert!(m.unknown().is_empty());
         assert_eq!(m.read(0x8b, 0), 0);
         m.write(0x8b, 1);
