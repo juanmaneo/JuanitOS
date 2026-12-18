@@ -3,15 +3,18 @@
 //! server's BMC show) and the frame buffer the firmware left in graphics
 //! mode (what a laptop's screen shows). Both get every line.
 //!
-//! The kernel runs one CPU with interrupts disabled, so the console is a
-//! plain `RefCell`; a nested use (a panic while printing) is skipped
-//! rather than deadlocked.
+//! Every processor prints, so the console is behind a spinlock and a
+//! line is never cut by another. A nested use on the processor that
+//! holds it (a fault or a panic while printing) is skipped rather than
+//! deadlocked.
 
-use core::cell::RefCell;
 use core::fmt::{self, Write};
+use core::sync::atomic::{AtomicU64, Ordering};
 
+use crate::arch::pic;
 use crate::cpu::{inb, outb};
 use crate::fb::FbConsole;
+use crate::sync::SpinLock;
 
 const COM1: u16 = 0x3f8;
 
@@ -20,16 +23,30 @@ struct Console {
     fb: Option<FbConsole>,
 }
 
-struct Global(RefCell<Console>);
+// SAFETY: the frame buffer is plain memory any processor may draw to;
+// the lock makes sure only one does at a time.
+unsafe impl Send for Console {}
 
-// SAFETY: single CPU, interrupts disabled for the kernel's whole life;
-// nothing touches the console concurrently.
-unsafe impl Sync for Global {}
-
-static CONSOLE: Global = Global(RefCell::new(Console {
+static CONSOLE: SpinLock<Console> = SpinLock::new(Console {
     serial: false,
     fb: None,
-}));
+});
+
+/// The local APIC ID of the processor holding the console, plus one;
+/// 0 when free.
+static OWNER: AtomicU64 = AtomicU64::new(0);
+
+/// Run `f` on the console, unless this processor is already in it.
+fn with_console(f: impl FnOnce(&mut Console)) {
+    let me = u64::from(pic::apic_id()) + 1;
+    if OWNER.load(Ordering::Relaxed) == me {
+        return;
+    }
+    let mut c = CONSOLE.lock();
+    OWNER.store(me, Ordering::Relaxed);
+    f(&mut c);
+    OWNER.store(0, Ordering::Relaxed);
+}
 
 /// Program COM1. A machine without one (a MacBook) ignores the writes.
 pub fn init_serial() {
@@ -43,16 +60,12 @@ pub fn init_serial() {
         outb(COM1 + 2, 0xc7); // FIFO on, cleared, 14-byte threshold
         outb(COM1 + 4, 0x03); // DTR, RTS
     }
-    if let Ok(mut c) = CONSOLE.0.try_borrow_mut() {
-        c.serial = true;
-    }
+    with_console(|c| c.serial = true);
 }
 
 /// Give the console the frame buffer.
 pub fn set_framebuffer(fb: FbConsole) {
-    if let Ok(mut c) = CONSOLE.0.try_borrow_mut() {
-        c.fb = Some(fb);
-    }
+    with_console(|c| c.fb = Some(fb));
 }
 
 fn serial_write_byte(b: u8) {
@@ -86,18 +99,18 @@ impl Write for Console {
 }
 
 pub fn write_fmt(args: fmt::Arguments<'_>) {
-    if let Ok(mut c) = CONSOLE.0.try_borrow_mut() {
+    with_console(|c| {
         let _ = c.write_fmt(args);
-    }
+    });
 }
 
 /// Draw the title band (frame buffer only).
 pub fn banner(title: &str, subtitle: &str) {
-    if let Ok(mut c) = CONSOLE.0.try_borrow_mut() {
+    with_console(|c| {
         if let Some(fb) = c.fb.as_mut() {
             fb.banner(title, subtitle);
         }
-    }
+    });
 }
 
 #[macro_export]

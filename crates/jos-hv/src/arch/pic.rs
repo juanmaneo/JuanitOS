@@ -7,7 +7,8 @@
 //!
 //! The local APIC's mode (xAPIC registers in memory, or x2APIC MSRs) is
 //! read once by [`silence`] and kept, since every end of interrupt needs
-//! it.
+//! it. The other processors must be in the same mode ([`silence_ap`]);
+//! the boot processor wakes them with [`send_ipi`].
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -23,7 +24,12 @@ const APIC_BASE_X2APIC: u64 = 1 << 10;
 const APIC_BASE_ENABLE: u64 = 1 << 11;
 
 /// Local APIC registers (MMIO offsets; x2APIC MSR = 0x800 + offset / 16).
+const LAPIC_ID: u32 = 0x20;
 const LAPIC_EOI: u32 = 0xb0;
+const LAPIC_ICR_LOW: u32 = 0x300;
+const LAPIC_ICR_HIGH: u32 = 0x310;
+const X2APIC_ICR: u32 = 0x830;
+const ICR_PENDING: u32 = 1 << 12;
 const LAPIC_LVTS: [u32; 7] = [0x2f0, 0x320, 0x330, 0x340, 0x350, 0x360, 0x370];
 pub const LVT_MASKED: u32 = 1 << 16;
 
@@ -87,6 +93,22 @@ pub fn lapic_write(reg: u32, value: u32) {
     }
 }
 
+/// This processor's local APIC ID (0 before [`silence`] or without an
+/// APIC).
+pub fn apic_id() -> u32 {
+    match apic() {
+        Apic::None => 0,
+        Apic::Mmio(_) => lapic_read(LAPIC_ID) >> 24,
+        Apic::X2 => lapic_read(LAPIC_ID),
+    }
+}
+
+fn mask_lvts() {
+    for reg in LAPIC_LVTS {
+        lapic_write(reg, lapic_read(reg) | LVT_MASKED);
+    }
+}
+
 /// Mask everything. Returns a description for the log.
 pub fn silence() -> &'static str {
     // SAFETY: the PIC data ports take the interrupt mask.
@@ -103,13 +125,44 @@ pub fn silence() -> &'static str {
         },
         Ordering::Relaxed,
     );
-    for reg in LAPIC_LVTS {
-        lapic_write(reg, lapic_read(reg) | LVT_MASKED);
-    }
+    mask_lvts();
     match found {
         Apic::None => "PICs masked; no local APIC",
         Apic::Mmio(_) => "PICs masked; local APIC LVTs masked (xAPIC)",
         Apic::X2 => "PICs masked; local APIC LVTs masked (x2APIC)",
+    }
+}
+
+/// On another processor: check its local APIC is in the boot
+/// processor's mode (INIT keeps the mode the firmware chose, which is
+/// the same on every processor), then mask its LVTs.
+pub fn silence_ap() -> Result<(), &'static str> {
+    if detect() != apic() {
+        return Err("its local APIC is not in the boot processor's mode");
+    }
+    mask_lvts();
+    Ok(())
+}
+
+/// Send the inter-processor interrupt `icr` (the low ICR word: vector,
+/// delivery mode, level) to the processor with local APIC ID `id`, and
+/// wait until the APIC has sent it.
+pub fn send_ipi(id: u32, icr: u32) {
+    match apic() {
+        Apic::None => {}
+        Apic::Mmio(_) => {
+            lapic_write(LAPIC_ICR_HIGH, id << 24);
+            lapic_write(LAPIC_ICR_LOW, icr);
+            for _ in 0..1_000_000 {
+                if lapic_read(LAPIC_ICR_LOW) & ICR_PENDING == 0 {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+        }
+        // SAFETY: x2APIC mode is on, so the 64-bit ICR MSR exists; it
+        // sends on write.
+        Apic::X2 => unsafe { cpu::wrmsr(X2APIC_ICR, (u64::from(id) << 32) | u64::from(icr)) },
     }
 }
 

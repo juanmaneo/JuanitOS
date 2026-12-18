@@ -13,10 +13,12 @@
 #   tools/uefi-test.sh hv              # jos-hv.efi: the hypervisor kernel runs its built-in
 #                                      # guest (needs KVM: VT-x/AMD-V cannot be emulated)
 #   tools/uefi-test.sh hv-shot         # same without the exit device, to capture the screen
+#   tools/uefi-test.sh hv-smp          # same on 4 CPUs: one VM per CPU
 #   tools/uefi-test.sh hv-guest        # jos-hv with tools/hv-guest.asm as EFI/JUANITOS/GUEST.BIN
 #   tools/uefi-test.sh hv-linux [K]    # jos-hv boots Linux kernel K (default: the host's
 #                                      # newest /boot/vmlinuz-*), tools/hv-linux/init.c as /init
 #   tools/uefi-test.sh hv-linux-shot [K] # same without the exit device, to capture the screen
+#   tools/uefi-test.sh hv-linux-smp [K]  # same on 4 CPUs: four Linux VMs at once
 #   tools/uefi-test.sh boot-hv         # jos-boot's menu -> "Hypervisor kernel" -> jos-hv
 #   tools/uefi-test.sh build           # just (re)build the .efi files and images
 #
@@ -190,6 +192,16 @@ hv)
 	grep -q 'guest> Long mode: 64-bit code, EFER.LMA set' "$log" || \
 		{ echo "hv: the guest did not reach long mode"; exit 1; }
 	echo "hv: guest went from real to long mode and halted" ;;
+hv-smp)
+	[ -w /dev/kvm ] || { echo "hv-smp needs KVM (/dev/kvm)"; exit 1; }
+	[ -f "$uefi/jos-hv.efi" ] || build
+	fat_image "$out/hv.img" 4 "$uefi/jos-hv.efi=EFI/BOOT/BOOTX64.EFI"
+	RUN_SMP=4 run hv-smp 30 -drive format=raw,file="$out/hv.img" \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04
+	[ "$qemu_status" -eq 33 ] || { echo "hv-smp: kernel reported failure (qemu exit $qemu_status)"; exit 1; }
+	[ "$(grep -c '^vm[0-3]> Long mode: 64-bit code, EFER.LMA set' "$log")" -eq 4 ] || \
+		{ echo "hv-smp: not every CPU's guest reached long mode"; exit 1; }
+	echo "hv-smp: four guests on four CPUs went to long mode and halted" ;;
 hv-shot)
 	[ -w /dev/kvm ] || { echo "hv-shot needs KVM (/dev/kvm)"; exit 1; }
 	[ -f "$uefi/jos-hv.efi" ] || build
@@ -230,7 +242,7 @@ boot-hv)
 	grep -q 'guest> Hello from a real-mode guest' "$log" || \
 		{ echo "boot-hv: the guest did not run"; exit 1; }
 	echo "boot-hv: jos-boot chain-loaded jos-hv and the guest halted" ;;
-hv-linux|hv-linux-shot)
+hv-linux|hv-linux-shot|hv-linux-smp)
 	mode=$1
 	[ -w /dev/kvm ] || { echo "$mode needs KVM (/dev/kvm)"; exit 1; }
 	[ -f "$uefi/jos-hv.efi" ] || build
@@ -252,6 +264,15 @@ hv-linux|hv-linux-shot)
 		RUN_MEM=1024 run hv-linux-shot 60 -drive format=raw,file="$out/hv-linux.img"
 		exit 0
 	fi
+	if [ "$mode" = hv-linux-smp ]; then
+		RUN_SMP=4 RUN_MEM=2048 run hv-linux-smp 120 -drive format=raw,file="$out/hv-linux.img" \
+			-device isa-debug-exit,iobase=0xf4,iosize=0x04
+		[ "$qemu_status" -eq 33 ] || { echo "hv-linux-smp: kernel reported failure (qemu exit $qemu_status)"; exit 1; }
+		[ "$(grep -c '^vm[0-3]> Hello from Linux userspace on JuanitOS hv' "$log")" -eq 4 ] || \
+			{ echo "hv-linux-smp: not every Linux VM reached userspace"; exit 1; }
+		echo "hv-linux-smp: four Linux VMs on four CPUs booted to userspace and halted"
+		exit 0
+	fi
 	RUN_MEM=1024 run hv-linux 120 -drive format=raw,file="$out/hv-linux.img" \
 		-device isa-debug-exit,iobase=0xf4,iosize=0x04
 	[ "$qemu_status" -eq 33 ] || { echo "hv-linux: kernel reported failure (qemu exit $qemu_status)"; exit 1; }
@@ -259,5 +280,5 @@ hv-linux|hv-linux-shot)
 		{ echo "hv-linux: Linux did not reach userspace"; exit 1; }
 	echo "hv-linux: Linux booted to userspace and halted" ;;
 *)
-	sed -n 2,22p "$0"; exit 2 ;;
+	sed -n 2,24p "$0"; exit 2 ;;
 esac

@@ -40,6 +40,22 @@ impl PhysMemory {
         Ok(phys)
     }
 
+    /// A pool of its own for another processor: `bytes` of contiguous
+    /// frames taken from this one.
+    pub fn carve(&mut self, bytes: u64) -> Result<Self, &'static str> {
+        let pages = bytes.div_ceil(PAGE);
+        let start = self
+            .map
+            .alloc(pages, PAGE)
+            .ok_or("out of physical memory")?;
+        let mut map = FrameMap::new();
+        map.add(Region {
+            start,
+            len: pages * PAGE,
+        });
+        Ok(PhysMemory { map })
+    }
+
     pub fn alloc_page(&mut self) -> Result<u64, &'static str> {
         self.alloc_zeroed(1, PAGE)
     }

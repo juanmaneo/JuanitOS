@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! The interrupt descriptor table. Exceptions (vectors 0..32) print the
 //! register state and halt: a fault in the hypervisor is fatal, and the
-//! dump is what debugging it starts from. The host timer's vector goes
-//! to [`super::timer`]; other hardware interrupts are acknowledged,
-//! counted and ignored. Interrupts only arrive where the kernel lets
-//! them in: after a VM exit (see [`crate::vm`]) or in a timer sleep.
+//! dump is what debugging it starts from. The host timer's interrupt is
+//! only acknowledged: it exists to wake the processor or end a guest's
+//! run (see [`super::timer`]). Other hardware interrupts are
+//! acknowledged, counted and ignored. Interrupts only arrive where the
+//! kernel lets them in: after a VM exit (see [`crate::vm`]) or in a timer
+//! sleep. All processors share the table.
 //!
 //! Every vector has a 16-byte stub in `isr_stubs`: push an error code if
 //! the CPU did not, then `call` the common entry, which saves the
@@ -13,6 +15,7 @@
 
 use alloc::boxed::Box;
 use core::arch::global_asm;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::gdt;
 use crate::cpu::{self, DescriptorTablePointer};
@@ -130,7 +133,12 @@ fn gate(handler: u64, ist: u8) -> [u64; 2] {
     [low, handler >> 32]
 }
 
-/// Build and load the table.
+/// Where [`init`] put the table, for [`load`].
+static IDT_BASE: AtomicU64 = AtomicU64::new(0);
+
+const IDT_LIMIT: u16 = (core::mem::size_of::<Idt>() - 1) as u16;
+
+/// Build and load the table (on the boot processor).
 pub fn init() {
     let base = isr_stubs as *const () as usize as u64;
     let idt = Box::leak(Box::new(Idt {
@@ -144,9 +152,15 @@ pub fn init() {
         };
         *entry = gate(base + 16 * vector as u64, ist);
     }
+    IDT_BASE.store(idt as *const Idt as u64, Ordering::Release);
+    load();
+}
+
+/// Load the table [`init`] built (on every processor; they share it).
+pub fn load() {
     let ptr = DescriptorTablePointer {
-        limit: (core::mem::size_of::<Idt>() - 1) as u16,
-        base: idt as *const Idt as u64,
+        limit: IDT_LIMIT,
+        base: IDT_BASE.load(Ordering::Acquire),
     };
     // SAFETY: the table is leaked and every entry points at a stub.
     unsafe { cpu::lidt(&ptr) };
@@ -188,12 +202,10 @@ static EXCEPTION_NAMES: [&str; 32] = [
 ];
 
 /// Stray hardware interrupts seen (they are acknowledged and ignored).
-static mut STRAY_INTERRUPTS: u64 = 0;
+static STRAY_INTERRUPTS: AtomicU64 = AtomicU64::new(0);
 
 pub fn stray_interrupts() -> u64 {
-    // SAFETY: single CPU; only read here and written in `dispatch`, which
-    // cannot run while this reads (interrupts are disabled).
-    unsafe { core::ptr::read_volatile(core::ptr::addr_of!(STRAY_INTERRUPTS)) }
+    STRAY_INTERRUPTS.load(Ordering::Relaxed)
 }
 
 impl Frame {
@@ -207,18 +219,14 @@ impl Frame {
 extern "sysv64" fn dispatch(frame: &Frame) {
     let vector = frame.vector();
     if vector == u64::from(super::timer::VECTOR) {
-        super::timer::fired();
+        super::pic::lapic_eoi();
         return;
     }
     if vector == u64::from(super::timer::SPURIOUS) {
         return;
     }
     if vector >= 32 {
-        // SAFETY: as in `stray_interrupts`; this runs with IF clear.
-        unsafe {
-            let p = core::ptr::addr_of_mut!(STRAY_INTERRUPTS);
-            core::ptr::write_volatile(p, core::ptr::read_volatile(p) + 1);
-        }
+        STRAY_INTERRUPTS.fetch_add(1, Ordering::Relaxed);
         super::pic::end_of_interrupt(vector);
         return;
     }

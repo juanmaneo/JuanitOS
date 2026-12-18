@@ -7,6 +7,7 @@
 //!
 //! What lives here:
 //!
+//! - [`acpi`]: the machine's processors, from the firmware's MADT;
 //! - [`ctrl`]: fitting the VMX controls we want into what the CPU allows;
 //! - [`decode`]: the exit qualification of VM exits (I/O ports, control
 //!   registers) in both the Intel and the AMD encoding;
@@ -44,6 +45,7 @@
 
 extern crate alloc;
 
+pub mod acpi;
 pub mod cpuid;
 pub mod ctrl;
 pub mod decode;

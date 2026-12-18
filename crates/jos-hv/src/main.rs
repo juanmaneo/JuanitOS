@@ -2,11 +2,12 @@
 //! `jos-hv` — the JuanitOS hypervisor kernel.
 //!
 //! A UEFI application that does not return: it takes the screen, the
-//! memory and the CPU from the firmware, turns on the virtualisation
-//! extensions (Intel VT-x with EPT, or AMD-V with nested paging), and
-//! runs a guest from the reset state, servicing its exits itself. It is
-//! the seed of a type-1 hypervisor in Rust that will one day run FreeBSD
-//! and the qubes the way bhyve does today.
+//! memory and the processors from the firmware, turns on the
+//! virtualisation extensions (Intel VT-x with EPT, or AMD-V with nested
+//! paging), and runs one VM per processor from the reset state,
+//! servicing their exits itself. It is the seed of a type-1 hypervisor
+//! in Rust that will one day run FreeBSD and the qubes the way bhyve
+//! does today.
 //!
 //! The guest is, in order of preference, from the boot volume:
 //!
@@ -16,8 +17,9 @@
 //! - a flat binary for 0000:7C00, `\EFI\JUANITOS\GUEST.BIN`;
 //! - the built-in real-to-long-mode guest of [`vm::guest`].
 //!
-//! The kernel relays the guest's console, reports how it ended on the
-//! screen and the serial port, then resets the machine.
+//! Every VM runs its own copy of it, as far as memory goes. The kernel
+//! relays the guests' consoles, reports how each ended on the screen and
+//! the serial port, then resets the machine.
 //!
 //! Boot order:
 //!
@@ -25,10 +27,13 @@
 //! 2. the CPU is identified and the extensions probed, so a machine
 //!    that cannot run guests says so before anything irreversible;
 //! 3. the guest is read from the boot volume, the TSC is measured
-//!    against the firmware's stall and the date read from its clock;
+//!    against the firmware's stall, the date read from its clock, the
+//!    processors listed from its ACPI tables and a start-up page taken;
 //! 4. boot services end; from here the firmware is gone;
 //! 5. interrupts off and masked, our GDT/TSS, IDT, timer, page tables;
-//! 6. the VM is built and run; its console lines are relayed;
+//! 6. a VM per processor is loaded, the other processors are woken into
+//!    theirs, the boot processor runs the first; console lines are
+//!    relayed as they come;
 //! 7. the summary, then a reset (QEMU is asked to exit instead).
 
 #![no_std]
@@ -42,7 +47,9 @@ mod cpu;
 mod fb;
 mod heap;
 mod mem;
+mod sync;
 mod vm;
+mod vms;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -51,11 +58,10 @@ use jos_hv::layout::{
     self, GUEST_ENTRY_IP, GUEST_IMAGE_MAX, GUEST_LOAD_ADDR, GUEST_MEM_BYTES, GUEST_STACK_SP,
 };
 use jos_hv::linux::{self, Kernel};
-use jos_hv::platform::{Clock, Platform};
+
 use jos_hv::rtc::DateTime;
 use jos_hv::seg::StartState;
-use jos_hv::stats::ExitStats;
-use jos_hv::Vendor;
+
 use uefi::boot::{self, MemoryType, OpenProtocolAttributes, OpenProtocolParams};
 use uefi::mem::memory_map::MemoryMap;
 use uefi::proto::console::gop::{GraphicsOutput, PixelFormat};
@@ -63,9 +69,11 @@ use uefi::proto::unsafe_protocol;
 use uefi::runtime::{self, ResetType};
 use uefi::{CStr16, Status};
 
+use crate::arch::smp::{self, Trampoline};
 use crate::fb::{FbConsole, PixelLayout};
 use crate::mem::PhysMemory;
-use crate::vm::{GuestMemory, Outcome, Vcpu};
+use crate::vm::{GuestMemory, Outcome};
+use crate::vms::{Job, Report};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const GUEST_FILE: &CStr16 = uefi::cstr16!("\\EFI\\JUANITOS\\GUEST.BIN");
@@ -231,21 +239,28 @@ fn find_guest() -> Guest {
     }
 }
 
-/// Put the guest into fresh guest memory; its first CPU state.
-fn load_guest(
-    pm: &mut PhysMemory,
-    guest: &Guest,
-    tsc_hz: u64,
-) -> Result<(GuestMemory, StartState), String> {
+/// A guest in fresh guest memory, its first CPU state, and what it is
+/// (for the log).
+struct Loaded {
+    memory: GuestMemory,
+    start: StartState,
+    about: Vec<String>,
+}
+
+/// Put the guest into fresh guest memory.
+fn load_guest(pm: &mut PhysMemory, guest: &Guest, tsc_hz: u64) -> Result<Loaded, String> {
     match guest {
         Guest::BootSector { image, source } => {
-            println!(
-                "Guest: {} byte boot image, {source}, at {GUEST_LOAD_ADDR:#x}",
-                image.len()
-            );
-            let gm = GuestMemory::new(pm, GUEST_MEM_BYTES)?;
-            gm.load(GUEST_LOAD_ADDR, image)?;
-            Ok((gm, StartState::real_mode(GUEST_ENTRY_IP, GUEST_STACK_SP)))
+            let memory = GuestMemory::new(pm, GUEST_MEM_BYTES)?;
+            memory.load(GUEST_LOAD_ADDR, image)?;
+            Ok(Loaded {
+                memory,
+                start: StartState::real_mode(GUEST_ENTRY_IP, GUEST_STACK_SP),
+                about: alloc::vec![alloc::format!(
+                    "Guest: {} byte boot image, {source}, at {GUEST_LOAD_ADDR:#x}",
+                    image.len()
+                )],
+            })
         }
         Guest::Linux {
             kernel,
@@ -261,26 +276,31 @@ fn load_guest(
             }
             let initrd_len = initrd.as_ref().map(|i| i.len() as u64);
             let plan = linux::plan(&k, initrd_len, &cmdline, LINUX_MEM_BYTES)?;
-            println!(
-                "Guest: Linux, boot protocol {}.{:02}, {} KiB kernel, {}",
-                k.version >> 8,
-                k.version & 0xff,
-                kernel.len() >> 10,
-                match initrd_len {
-                    Some(len) => alloc::format!("{} KiB RAM disk", len >> 10),
-                    None => String::from("no RAM disk"),
-                }
-            );
-            println!("  command line: {cmdline}");
-            let gm = GuestMemory::new(pm, LINUX_MEM_BYTES)?;
-            gm.load(linux::GDT_ADDR, &plan.gdt)?;
-            gm.load(linux::BOOT_PARAMS_ADDR, &plan.boot_params)?;
-            gm.load(linux::CMDLINE_ADDR, &plan.cmdline)?;
-            gm.load(linux::KERNEL_ADDR, k.payload)?;
+            let memory = GuestMemory::new(pm, LINUX_MEM_BYTES)?;
+            memory.load(linux::GDT_ADDR, &plan.gdt)?;
+            memory.load(linux::BOOT_PARAMS_ADDR, &plan.boot_params)?;
+            memory.load(linux::CMDLINE_ADDR, &plan.cmdline)?;
+            memory.load(linux::KERNEL_ADDR, k.payload)?;
             if let (Some(addr), Some(data)) = (plan.initrd_addr, initrd) {
-                gm.load(addr, data)?;
+                memory.load(addr, data)?;
             }
-            Ok((gm, plan.start))
+            Ok(Loaded {
+                memory,
+                start: plan.start,
+                about: alloc::vec![
+                    alloc::format!(
+                        "Guest: Linux, boot protocol {}.{:02}, {} KiB kernel, {}",
+                        k.version >> 8,
+                        k.version & 0xff,
+                        kernel.len() >> 10,
+                        match initrd_len {
+                            Some(len) => alloc::format!("{} KiB RAM disk", len >> 10),
+                            None => String::from("no RAM disk"),
+                        }
+                    ),
+                    alloc::format!("  command line: {cmdline}"),
+                ],
+            })
         }
     }
 }
@@ -349,7 +369,7 @@ fn main() -> Status {
     runtime::reset(ResetType::COLD, Status::SUCCESS, None)
 }
 
-/// Everything after the banner. `true` if the guest ran to a halt.
+/// Everything after the banner. `true` if every guest ran to a halt.
 fn run() -> bool {
     // 2. The CPU.
     let vendor = cpu::vendor();
@@ -359,12 +379,7 @@ fn run() -> bool {
         vendor.name(),
         cpu::physical_address_bits()
     );
-    let probe = match vendor {
-        Vendor::Intel => vm::vmx::probe(),
-        Vendor::Amd => vm::svm::probe(),
-        Vendor::Other => Err(String::from("neither Intel nor AMD")),
-    };
-    let found = match probe {
+    let found = match vm::probe(vendor) {
         Ok(found) => found,
         Err(e) => {
             println!("This CPU cannot run guests: {e}");
@@ -375,7 +390,8 @@ fn run() -> bool {
         println!("  {line}");
     }
 
-    // 3. The guest, time and date, while the firmware can still tell.
+    // 3. The guest, time, date and processors, while the firmware can
+    // still tell.
     let guest = find_guest();
     let tsc_hz = measure_tsc();
     let now = firmware_time();
@@ -389,6 +405,7 @@ fn run() -> bool {
         now.minute,
         now.second
     );
+    let processors = smp::processors().and_then(|ids| Ok((ids, Trampoline::reserve()?)));
 
     // 4. Leave the firmware.
     println!("Exiting boot services...");
@@ -433,76 +450,103 @@ fn run() -> bool {
         top >> 30
     );
 
-    // 6. The VM.
-    let (gm, start) = match load_guest(&mut pm, &guest, tsc_hz) {
-        Ok(loaded) => loaded,
+    // 6. The VMs: one per processor, as far as memory goes.
+    let bsp = arch::pic::apic_id();
+    let (others, trampoline) = match processors {
+        Ok((ids, trampoline)) => {
+            let list: Vec<String> = ids.iter().map(|id| alloc::format!("{id}")).collect();
+            println!(
+                "Processors: {} (local APIC IDs {}; this is {bsp}), start-up page {:#x}",
+                ids.len(),
+                list.join(" "),
+                trampoline.page()
+            );
+            let others: Vec<u32> = ids.into_iter().filter(|id| *id != bsp).collect();
+            (others, Some(trampoline))
+        }
         Err(e) => {
-            println!("Guest: {e}");
-            return false;
+            println!("Processors: only this one ({e})");
+            (Vec::new(), None)
         }
     };
+    let mut jobs: Vec<Job> = Vec::new();
+    for i in 0..=others.len() {
+        let frames = match pm.carve(vms::VM_FRAMES) {
+            Ok(frames) => frames,
+            Err(e) => {
+                println!("VM {i}: {e}");
+                break;
+            }
+        };
+        let loaded = match load_guest(&mut pm, &guest, tsc_hz) {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                println!("VM {i}: {e}");
+                break;
+            }
+        };
+        if i == 0 {
+            for line in &loaded.about {
+                println!("{line}");
+            }
+        }
+        jobs.push(Job {
+            label: String::new(),
+            memory: loaded.memory,
+            start: loaded.start,
+            frames,
+            vendor,
+            cr3,
+            tsc_hz,
+            now,
+        });
+    }
     drop(guest);
-    println!(
-        "Guest memory: {} MiB at host {:#x}",
-        mib(gm.size),
-        gm.host_base
-    );
-    let host = vm::vmx::HostState { gdt, cr3 };
-    let built: Result<alloc::boxed::Box<dyn Vcpu>, String> = match vendor {
-        Vendor::Intel => vm::vmx::VmxVcpu::new(&mut pm, &gm, &host, &start)
-            .map(|v| alloc::boxed::Box::new(v) as _),
-        _ => vm::svm::SvmVcpu::new(&mut pm, &gm, &start).map(|v| alloc::boxed::Box::new(v) as _),
+    let count = jobs.len();
+    if count == 0 {
+        return false;
+    }
+    for (i, job) in jobs.iter_mut().enumerate() {
+        job.label = if count == 1 {
+            String::from("guest")
+        } else {
+            alloc::format!("vm{i}")
+        };
+        println!(
+            "{}: {} MiB of guest memory at host {:#x}",
+            job.label,
+            mib(job.memory.size),
+            job.memory.host_base
+        );
+    }
+    let mut jobs = jobs.into_iter();
+    let Some(first) = jobs.next() else {
+        return false;
     };
-    let mut vcpu = match built {
-        Ok(v) => v,
-        Err(e) => {
-            println!("Cannot create the virtual CPU: {e}");
-            return false;
+    let mut aps = Vec::new();
+    if let Some(trampoline) = &trampoline {
+        for (id, job) in others.iter().zip(jobs) {
+            let label = job.label.clone();
+            match vms::start(trampoline, *id, job, tsc_hz) {
+                Ok(ap) => aps.push(ap),
+                Err(e) => {
+                    // The start-up page may still be in use: no more.
+                    println!("{label}: processor {id} did not start: {e}");
+                    break;
+                }
+            }
         }
-    };
-    println!("Virtual CPU on {}: entering the guest", vcpu.name());
-    let mut stats = ExitStats::new();
-    let started = cpu::rdtsc();
-    let mut platform = Platform::new(
-        Clock {
-            start: started,
-            hz: tsc_hz,
-        },
-        now,
-    );
-    let outcome = vm::run_guest(vcpu.as_mut(), &gm, &mut stats, &mut platform);
-    let cycles = cpu::rdtsc().wrapping_sub(started);
+    }
+    let mut reports = alloc::vec![vms::run(first, gdt)];
+    for ap in &aps {
+        reports.push(ap.wait());
+    }
 
     // 7. The summary.
     println!();
-    let ok = match &outcome {
-        Outcome::Halted => {
-            println!(
-                "Guest halted after {} exits ({} ms).",
-                stats.total(),
-                cycles * 1000 / tsc_hz.max(1)
-            );
-            true
-        }
-        Outcome::Reset => {
-            println!("Guest reset its machine after {} exits.", stats.total());
-            false
-        }
-        Outcome::TripleFault => {
-            println!("Guest triple-faulted after {} exits.", stats.total());
-            false
-        }
-        Outcome::Stopped(why) => {
-            println!("Guest stopped after {} exits: {why}", stats.total());
-            false
-        }
-    };
-    for line in vcpu.describe() {
-        println!("  {line}");
-    }
-    println!("Exits:");
-    for line in stats.lines() {
-        println!("  {line}");
+    let mut ok = true;
+    for report in &reports {
+        ok &= summarize(report, tsc_hz);
     }
     let (used, free) = heap::usage();
     println!(
@@ -515,6 +559,48 @@ fn run() -> bool {
     ok
 }
 
+/// Print how a VM ended; `true` if its guest halted.
+fn summarize(report: &Report, tsc_hz: u64) -> bool {
+    let Report {
+        label,
+        outcome,
+        stats,
+        cpu,
+        cycles,
+    } = report;
+    let exits = stats.total();
+    let ok = match outcome {
+        Outcome::Halted => {
+            println!(
+                "{label}: halted after {exits} exits ({} ms).",
+                cycles * 1000 / tsc_hz.max(1)
+            );
+            true
+        }
+        Outcome::Reset => {
+            println!("{label}: reset its machine after {exits} exits.");
+            false
+        }
+        Outcome::TripleFault => {
+            println!("{label}: triple-faulted after {exits} exits.");
+            false
+        }
+        Outcome::Stopped(why) => {
+            println!("{label}: stopped after {exits} exits: {why}");
+            false
+        }
+    };
+    for line in cpu {
+        println!("  {line}");
+    }
+    if exits > 0 {
+        println!("{label}: exits:");
+        for line in stats.lines() {
+            println!("  {line}");
+        }
+    }
+    ok
+}
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     println!();

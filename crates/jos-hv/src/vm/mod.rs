@@ -35,11 +35,22 @@ use jos_hv::msr::VirtualMsrs;
 use jos_hv::platform::{Effect, Platform};
 use jos_hv::stats::ExitStats;
 use jos_hv::walk::{self, GuestPhys, Paging};
+use jos_hv::Vendor;
 
-use crate::arch::timer;
+use crate::arch::timer::Timer;
 use crate::cpu;
 use crate::mem::{self, PhysMemory};
 use crate::println;
+
+/// Can this processor run guests? What was found, for the log. Run on
+/// every processor: the firmware sets each one up on its own.
+pub fn probe(vendor: Vendor) -> Result<Vec<String>, String> {
+    match vendor {
+        Vendor::Intel => vmx::probe(),
+        Vendor::Amd => svm::probe(),
+        Vendor::Other => Err(String::from("neither Intel nor AMD")),
+    }
+}
 
 /// The guest's general-purpose registers, as the entry stubs load and
 /// store them: the field order is the stubs' offsets.
@@ -330,7 +341,11 @@ pub enum Outcome {
 /// Before an entry: bring the platform up to now, hand the guest the
 /// interrupt it is owed (or ask to be told when it can take it), and
 /// make sure the host timer brings us back for the next device event.
-fn prepare_entry(vcpu: &mut dyn Vcpu, platform: &mut Platform) -> Result<(), String> {
+fn prepare_entry(
+    vcpu: &mut dyn Vcpu,
+    platform: &mut Platform,
+    timer: &mut Timer,
+) -> Result<(), String> {
     platform.update(cpu::rdtsc());
     if platform.interrupt_pending() && vcpu.ready_for_interrupt() {
         if let Some(vector) = platform.acknowledge() {
@@ -338,20 +353,20 @@ fn prepare_entry(vcpu: &mut dyn Vcpu, platform: &mut Platform) -> Result<(), Str
         }
     }
     vcpu.set_interrupt_window_exit(platform.interrupt_pending())?;
-    timer::arm(platform.next_event());
+    timer.arm(platform.next_event());
     Ok(())
 }
 
 /// `hlt` with interrupts enabled: the guest waits for its next
 /// interrupt, so the host sleeps until a device raises one.
-fn wait_for_interrupt(platform: &mut Platform) -> Result<(), String> {
+fn wait_for_interrupt(platform: &mut Platform, timer: &mut Timer) -> Result<(), String> {
     loop {
         platform.update(cpu::rdtsc());
         if platform.interrupt_pending() {
             return Ok(());
         }
         match platform.next_event() {
-            Some(deadline) => timer::sleep_until(deadline),
+            Some(deadline) => timer.sleep_until(deadline),
             None => {
                 return Err(String::from(
                     "the guest waits for an interrupt no device will raise",
@@ -422,16 +437,19 @@ fn handle_mmio(
     vcpu.advance(u64::from(insn.len))
 }
 
-/// Run the guest to its end, printing its console output as it comes.
+/// Run the guest to its end, printing its console output as it comes,
+/// each line after `label`.
 pub fn run_guest(
+    label: &str,
     vcpu: &mut dyn Vcpu,
     memory: &GuestMemory,
     stats: &mut ExitStats,
     platform: &mut Platform,
 ) -> Outcome {
     let mut msrs = VirtualMsrs::new();
+    let mut timer = Timer::default();
     let outcome = loop {
-        if let Err(e) = prepare_entry(vcpu, platform) {
+        if let Err(e) = prepare_entry(vcpu, platform, &mut timer) {
             break Outcome::Stopped(e);
         }
         let exit = match vcpu.run() {
@@ -456,11 +474,11 @@ pub fn run_guest(
             ExitKind::Hlt if !vcpu.interrupts_enabled() => break Outcome::Halted,
             ExitKind::Hlt => vcpu
                 .skip_instruction()
-                .and_then(|()| wait_for_interrupt(platform)),
+                .and_then(|()| wait_for_interrupt(platform, &mut timer)),
             ExitKind::Io(io) => match handle_io(vcpu.regs(), io, platform) {
                 Ok(Effect::Reset) => break Outcome::Reset,
                 Ok(Effect::Line(line)) => {
-                    println!("guest> {line}");
+                    println!("{label}> {line}");
                     vcpu.skip_instruction()
                 }
                 Ok(Effect::None) => vcpu.skip_instruction(),
@@ -484,9 +502,9 @@ pub fn run_guest(
             break Outcome::Stopped(e);
         }
     };
-    timer::arm(None);
+    timer.arm(None);
     if let Some(line) = platform.flush_console() {
-        println!("guest> {line}");
+        println!("{label}> {line}");
     }
     if !msrs.unknown().is_empty() {
         let list: Vec<String> = msrs
@@ -494,7 +512,7 @@ pub fn run_guest(
             .iter()
             .map(|m| alloc::format!("{m:#x}"))
             .collect();
-        println!("MSRs the guest found empty: {}", list.join(" "));
+        println!("{label}: MSRs the guest found empty: {}", list.join(" "));
     }
     outcome
 }
