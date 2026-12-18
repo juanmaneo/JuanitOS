@@ -49,6 +49,7 @@ use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::guest_acpi;
 use crate::layout::PAGE;
 use crate::linux::e820_map;
 use crate::seg::{Segment, StartState, AR_CODE, AR_DATA};
@@ -63,12 +64,12 @@ pub const GDT_ADDR: u64 = 0x5000;
 pub const TRAMPOLINE_ADDR: u64 = 0x6000;
 /// Nothing of the kernel's may go below this (the boot structures and
 /// the BIOS area).
-const LOW_END: u64 = 0x10_0000;
+pub const LOW_END: u64 = 0x10_0000;
 /// What the loader's page tables map.
-const MAPPED: u64 = 1 << 30;
+pub const MAPPED: u64 = 1 << 30;
 /// Room the kernel needs above `kernend` for its first allocations
 /// (stack, per-CPU data, page tables, message buffer) and to run at all.
-const HEADROOM: u64 = 32 << 20;
+pub const HEADROOM: u64 = 32 << 20;
 
 /// The GDT: userboot's selectors, plus 32-bit code for the trampoline.
 pub const CODE64: u16 = 0x08;
@@ -319,6 +320,12 @@ impl Env {
         for (name, value) in DEFAULT_ENV {
             env.set(name, value);
         }
+        // Where the ACPI tables are, as the loader tells the kernel
+        // (`acpi_get_root_from_loader`): no need to scan for them.
+        env.set(
+            "acpi.rsdp",
+            &alloc::format!("{:#010x}", guest_acpi::RSDP_ADDR),
+        );
         env
     }
 
@@ -339,9 +346,10 @@ impl Env {
 
     /// Add the settings of a `loader.conf`: `name=value` or
     /// `name="value"` lines, `#` comments. Malformed lines are skipped,
-    /// as the loader does after a complaint.
+    /// as the loader does after a complaint; so are lines with a NUL,
+    /// which would end the variable early in the kernel's copy.
     pub fn parse_conf(&mut self, text: &str) {
-        for line in text.lines() {
+        for line in text.lines().filter(|l| !l.contains('\0')) {
             let Some((name, rest)) = line.split_once('=') else {
                 continue;
             };
@@ -883,6 +891,7 @@ mod tests {
         let mut env = Env::defaults();
         assert_eq!(env.get("console"), Some("comconsole"));
         assert_eq!(env.get("hw.uart.console"), Some("io:0x3f8,br:115200"));
+        assert_eq!(env.get("acpi.rsdp"), Some("0x000f0000"));
         assert_eq!(env.howto(), RB_SERIAL);
         env.parse_conf(
             "# a comment=with an equals sign\n\
@@ -895,8 +904,10 @@ mod tests {
              two words=x\n\
              =x\n\
              empty=\n\
+             nul=a\0b\n\
              open=\"unterminated\n",
         );
+        assert_eq!(env.get("nul"), None);
         assert_eq!(env.get("boot_verbose"), Some("YES"));
         assert_eq!(env.get("boot_single"), Some("no"));
         assert_eq!(env.get("kern.hz"), Some("100"));
