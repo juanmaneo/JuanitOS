@@ -16,7 +16,9 @@
 //! |       | 0xCF9, the CMOS century, legacy devices but no 8042 or VGA  |
 //! | FACS  | empty (no sleep states to wake from)                         |
 //! | DSDT  | a processor device per CPU, COM1, the RTC and the PIT with    |
-//! |       | their resources, and `\_S5` (soft off, [`crate::pm::SLP_TYP_S5`]) |
+//! |       | their resources, the virtio-mmio devices (`LNRO0005`, as on  |
+//! |       | QEMU's microvm: registers and a level-triggered, active-high |
+//! |       | I/O APIC line), and `\_S5` (soft off, [`crate::pm::SLP_TYP_S5`]) |
 //! | MADT  | a local APIC per CPU (ACPI UID = APIC ID), the I/O APIC at    |
 //! |       | GSI 0, IRQ 0 on GSI 2, the SCI level-triggered, and LINT1 as  |
 //! |       | every processor's NMI input                                  |
@@ -156,8 +158,10 @@ fn madt(cpus: u8) -> Vec<u8> {
 }
 
 /// The tables for a VM of `cpus` processors (APIC IDs 0 to `cpus` - 1,
-/// at least one), to be loaded at [`RSDP_ADDR`].
-pub fn tables(cpus: u8) -> Vec<u8> {
+/// at least one) and the virtio devices `virtio` (register window base
+/// and I/O APIC line, see [`crate::virtio::Devices::windows`]), to be
+/// loaded at [`RSDP_ADDR`].
+pub fn tables(cpus: u8, virtio: &[(u64, u8)]) -> Vec<u8> {
     let cpus = cpus.max(1);
     let base = RSDP_ADDR as u32;
     let mut out = alloc::vec![0u8; 64];
@@ -168,7 +172,7 @@ pub fn tables(cpus: u8) -> Vec<u8> {
         at
     };
     let facs = place(&mut out, &facs(), 64);
-    let dsdt = place(&mut out, &aml::dsdt(cpus), 16);
+    let dsdt = place(&mut out, &aml::dsdt(cpus, virtio), 16);
     let fadt = place(&mut out, &fadt(facs, dsdt), 16);
     let madt = place(&mut out, &madt(cpus), 16);
     let mut rsdt = Vec::new();
@@ -198,6 +202,7 @@ mod aml {
     use alloc::vec::Vec;
 
     use crate::pm;
+    use crate::virtio;
 
     const ZERO: u8 = 0x00;
     const ONE: u8 = 0x01;
@@ -302,6 +307,33 @@ mod aml {
         package(&[BUFFER], &content)
     }
 
+    /// A resource template: a 32-bit memory range (read-write) and one
+    /// extended interrupt (a consumer, level-triggered, active-high,
+    /// exclusive) on `gsi`.
+    fn mmio_resources(base: u32, len: u32, gsi: u8) -> Vec<u8> {
+        let mut template = alloc::vec![0x86, 9, 0, 1];
+        template.extend_from_slice(&base.to_le_bytes());
+        template.extend_from_slice(&len.to_le_bytes());
+        template.extend_from_slice(&[0x89, 6, 0, 1, 1]);
+        template.extend_from_slice(&u32::from(gsi).to_le_bytes());
+        template.extend_from_slice(&[0x79, 0]);
+        let mut content = integer(template.len() as u32);
+        content.extend_from_slice(&template);
+        package(&[BUFFER], &content)
+    }
+
+    /// Virtio-mmio device `n`, the way Linux's virtio_mmio driver finds
+    /// it in ACPI: `_HID` "LNRO0005", `_CRS` its registers and line, and
+    /// `_CCA` (coherent DMA).
+    fn virtio_mmio(n: u8, base: u64, gsi: u8) -> Vec<u8> {
+        let mut body = name(b"_HID", &string(b"LNRO0005"));
+        body.extend(name(b"_UID", &integer(u32::from(n))));
+        body.extend(name(b"_CCA", &integer(1)));
+        let crs = mmio_resources(base as u32, virtio::STRIDE as u32, gsi);
+        body.extend(name(b"_CRS", &crs));
+        device(&numbered(b'V', n), &body)
+    }
+
     /// A legacy device with its `_HID`, `_UID` and `_CRS`.
     fn legacy(seg: &[u8; 4], hid: &[u8; 7], port: u16, len: u8, irq: u8) -> Vec<u8> {
         let mut body = name(b"_HID", &{
@@ -314,28 +346,33 @@ mod aml {
         device(seg, &body)
     }
 
-    /// The processor device name of CPU `n`: "C" and three hex digits.
-    fn cpu_name(n: u8) -> [u8; 4] {
+    /// The name of device `n` of a kind: its letter and three hex digits
+    /// ("C000" for CPU 0).
+    fn numbered(letter: u8, n: u8) -> [u8; 4] {
         let hex = |d: u8| {
             b"0123456789ABCDEF"
                 .get(usize::from(d & 0xf))
                 .copied()
                 .unwrap_or(b'0')
         };
-        [b'C', b'0', hex(n >> 4), hex(n)]
+        [letter, b'0', hex(n >> 4), hex(n)]
     }
 
-    /// The DSDT of a VM with `cpus` processors.
-    pub fn dsdt(cpus: u8) -> Vec<u8> {
+    /// The DSDT of a VM with `cpus` processors and the virtio devices
+    /// `virtio`.
+    pub fn dsdt(cpus: u8, virtio: &[(u64, u8)]) -> Vec<u8> {
         let mut sb = alloc::vec![ROOT, b'_', b'S', b'B', b'_'];
         for n in 0..cpus {
             let mut body = name(b"_HID", &string(b"ACPI0007"));
             body.extend(name(b"_UID", &integer(u32::from(n))));
-            sb.extend(device(&cpu_name(n), &body));
+            sb.extend(device(&numbered(b'C', n), &body));
         }
         sb.extend(legacy(b"COM1", b"PNP0501", 0x3f8, 8, 4));
         sb.extend(legacy(b"RTC_", b"PNP0B00", 0x70, 2, 8));
         sb.extend(legacy(b"TIMR", b"PNP0100", 0x40, 4, 0));
+        for (n, &(base, gsi)) in (0..=u8::MAX).zip(virtio) {
+            sb.extend(virtio_mmio(n, base, gsi));
+        }
         let mut aml = package(&[SCOPE], &sb);
         let s5 = u32::from(pm::SLP_TYP_S5);
         let mut pkg = alloc::vec![4];
@@ -360,7 +397,7 @@ mod aml {
             assert_eq!(integer(5), [0x0a, 5]);
             assert_eq!(integer(0x1234), [0x0b, 0x34, 0x12]);
             assert_eq!(integer(0x12_3456), [0x0c, 0x56, 0x34, 0x12, 0]);
-            assert_eq!(cpu_name(0x2a), *b"C02A");
+            assert_eq!(numbered(b'C', 0x2a), *b"C02A");
             // PkgLength in one, two and three bytes.
             assert_eq!(package(&[0x12], &[7; 0x3e])[1], 0x3f);
             let p = package(&[0x12], &[7; 0x3f]);
@@ -404,7 +441,7 @@ mod tests {
 
     #[test]
     fn rsdp_rsdt_and_xsdt() {
-        let block = tables(2);
+        let block = tables(2, &[]);
         assert!(block.len() <= MAX_SIZE);
         assert_eq!(&block[..8], b"RSD PTR ");
         let sum = |b: &[u8]| b.iter().fold(0u8, |a, b| a.wrapping_add(*b));
@@ -429,7 +466,7 @@ mod tests {
 
     #[test]
     fn fadt_facs_and_dsdt() {
-        let block = tables(1);
+        let block = tables(1, &[]);
         let xsdt = at(&block, u64_at(&block, 24));
         let fadt = at(&block, u64_at(xsdt, 36));
         assert_eq!(&fadt[..4], b"FACP");
@@ -458,11 +495,34 @@ mod tests {
         assert!(find(b"C000\x08_HID\x0dACPI0007\x00"));
         assert!(find(b"COM1\x08_HID\x0c\x41\xd0\x05\x01"));
         assert!(find(b"_S5_\x12\x08\x04\x0a\x05\x0a\x05\x00\x00"));
+        assert!(!find(b"LNRO0005"));
+    }
+
+    #[test]
+    fn virtio_devices_in_the_dsdt() {
+        let block = tables(1, &[(0xfeb0_0000, 16), (0xfeb0_1000, 17)]);
+        let xsdt = at(&block, u64_at(&block, 24));
+        let fadt = at(&block, u64_at(xsdt, 36));
+        let dsdt = at(&block, u64::from(u32_at(fadt, 40)));
+        let find = |needle: &[u8]| dsdt.windows(needle.len()).any(|w| w == needle);
+        // Device (V000) { Name (_HID, "LNRO0005") Name (_UID, Zero)
+        //   Name (_CCA, One) Name (_CRS, ResourceTemplate () {
+        //     Memory32Fixed (ReadWrite, 0xFEB00000, 0x00001000)
+        //     Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive)
+        //       { 16 } }) }
+        let v000: &[u8] = b"V000\x08_HID\x0dLNRO0005\x00\x08_UID\x00\x08_CCA\x01\
+            \x08_CRS\x11\x1a\x0a\x17\x86\x09\x00\x01\x00\x00\xb0\xfe\x00\x10\x00\x00\
+            \x89\x06\x00\x01\x01\x10\x00\x00\x00\x79\x00";
+        assert!(find(v000));
+        assert!(find(b"V001\x08_HID\x0dLNRO0005\x00\x08_UID\x01"));
+        assert!(find(
+            b"\x00\x10\xb0\xfe\x00\x10\x00\x00\x89\x06\x00\x01\x01\x11"
+        ));
     }
 
     #[test]
     fn madt() {
-        let block = tables(3);
+        let block = tables(3, &[]);
         let xsdt = at(&block, u64_at(&block, 24));
         let madt = at(&block, u64_at(xsdt, 44));
         assert_eq!(&madt[..4], b"APIC");
@@ -483,8 +543,8 @@ mod tests {
         assert_eq!(entries[5], [2, 10, 0, 9, 9, 0, 0, 0, 0xd, 0]);
         assert_eq!(entries[6], [4, 6, 0xff, 0, 0, 1]);
         // No processors still means one; the most fit.
-        assert_eq!(tables(0), tables(1));
-        assert!(tables(255).len() <= MAX_SIZE);
+        assert_eq!(tables(0, &[]), tables(1, &[]));
+        assert!(tables(255, &[]).len() <= MAX_SIZE);
     }
 
     /// The tables in guest memory at [`RSDP_ADDR`].
@@ -506,7 +566,7 @@ mod tests {
     #[test]
     fn the_host_parser_agrees() {
         // What jos-hv reads from the firmware, it reads from its guests.
-        let bios = Bios(tables(4));
+        let bios = Bios(tables(4, &[]));
         assert_eq!(
             crate::acpi::cpus(&bios, RSDP_ADDR),
             Ok(alloc::vec![0, 1, 2, 3])

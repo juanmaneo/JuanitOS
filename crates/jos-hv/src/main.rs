@@ -254,14 +254,8 @@ struct Loaded {
     about: Vec<String>,
 }
 
-/// Put the guest into fresh guest memory; a Linux kernel is told about
-/// its virtio devices with `devices` (command-line arguments).
-fn load_guest(
-    pm: &mut PhysMemory,
-    guest: &Guest,
-    tsc_hz: u64,
-    devices: &str,
-) -> Result<Loaded, String> {
+/// Put the guest into fresh guest memory.
+fn load_guest(pm: &mut PhysMemory, guest: &Guest, tsc_hz: u64) -> Result<Loaded, String> {
     match guest {
         Guest::BootSector { image, source } => {
             let memory = GuestMemory::new(pm, GUEST_MEM_BYTES)?;
@@ -283,11 +277,9 @@ fn load_guest(
             let k = Kernel::parse(kernel).map_err(|e| alloc::format!("{LINUX_KERNEL}: {e}"))?;
             let mut cmdline =
                 alloc::format!("{LINUX_BASE_CMDLINE} tsc_early_khz={}", tsc_hz / 1000);
-            for more in [devices, extra.as_str()] {
-                if !more.is_empty() {
-                    cmdline.push(' ');
-                    cmdline.push_str(more);
-                }
+            if !extra.is_empty() {
+                cmdline.push(' ');
+                cmdline.push_str(extra);
             }
             let initrd_len = initrd.as_ref().map(|i| i.len() as u64);
             let plan = linux::plan(&k, initrd_len, &cmdline, LINUX_MEM_BYTES)?;
@@ -518,10 +510,9 @@ fn run() -> bool {
                 break;
             }
         };
-        let cmdline = devices.linux_cmdline();
-        let loaded = match load_guest(&mut pm, &guest, tsc_hz, &cmdline).and_then(|loaded| {
-            // One virtual CPU per VM.
-            let acpi = guest_acpi::tables(1);
+        let loaded = match load_guest(&mut pm, &guest, tsc_hz).and_then(|loaded| {
+            // One virtual CPU per VM; its virtio devices are found there.
+            let acpi = guest_acpi::tables(1, &devices.windows());
             loaded.memory.load(guest_acpi::RSDP_ADDR, &acpi)?;
             Ok(loaded)
         }) {

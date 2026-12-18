@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! Virtio devices for the guests, on the MMIO transport (virtio 1.x,
-//! section 4.2, "version 2" registers): no PCI bus needed. Linux finds
-//! them from its command line, `virtio_mmio.device=<size>@<addr>:<irq>`
-//! ([`Devices::linux_cmdline`]).
+//! section 4.2, "version 2" registers): no PCI bus needed. The guest
+//! finds them in its ACPI tables ([`Devices::windows`] goes into the
+//! DSDT, see [`crate::guest_acpi`]), as on QEMU's microvm.
 //!
 //! - [`queue`]: split virtqueues, walked in guest memory;
 //! - [`blk`]: a disk ([`disk::CowDisk`]: a shared image, copied on write);
@@ -13,8 +13,8 @@
 //! Register accesses ([`Devices::read`], [`Devices::write`]) only change
 //! transport state: a queue notification is remembered, and the work is
 //! done in [`Devices::service`], which the hypervisor calls with the
-//! guest's memory before every entry. Each device has an interrupt line
-//! that is high while its interrupt status is not zero.
+//! guest's memory before every entry. Each device has a level-triggered
+//! interrupt line that is high while its interrupt status is not zero.
 
 pub mod blk;
 pub mod console;
@@ -42,9 +42,10 @@ pub trait GuestRam: GuestPhys {
 /// [`STRIDE`] bytes. Below the I/O APIC, above any RAM a guest has.
 pub const MMIO_BASE: u64 = 0xfeb0_0000;
 pub const STRIDE: u64 = 0x1000;
-/// The interrupt lines the devices get, in order: ISA lines no legacy
-/// device of the platform uses.
-pub const IRQS: [u8; 4] = [5, 9, 10, 11];
+/// The interrupt lines the devices get, in order: the I/O APIC's pins
+/// past the ISA ones, which are PCI-style level inputs (see
+/// [`crate::interrupts`]).
+pub const IRQS: [u8; 8] = [16, 17, 18, 19, 20, 21, 22, 23];
 
 /// "virt", little-endian.
 const MAGIC: u32 = 0x7472_6976;
@@ -397,14 +398,11 @@ impl Devices {
         self.slots.iter().any(|s| s.transport.device.polled())
     }
 
-    /// What tells Linux where the devices are.
-    pub fn linux_cmdline(&self) -> String {
-        let args: Vec<String> = self
-            .slots
-            .iter()
-            .map(|s| alloc::format!("virtio_mmio.device=4K@{:#x}:{}", s.base, s.irq))
-            .collect();
-        args.join(" ")
+    /// Where the devices are, for the guest's ACPI tables: the base of
+    /// each one's register window ([`STRIDE`] bytes) and its interrupt
+    /// line.
+    pub fn windows(&self) -> Vec<(u64, u8)> {
+        self.slots.iter().map(|s| (s.base, s.irq)).collect()
     }
 }
 
@@ -763,7 +761,7 @@ mod tests {
     fn the_bus() {
         let mut ram = Ram::new(0x10000);
         let mut bus = Devices::new();
-        assert_eq!(bus.linux_cmdline(), "");
+        assert_eq!(bus.windows(), []);
         assert!(!bus.polled());
         bus.add(Box::new(Echo::default())).unwrap();
         bus.add(Box::new(Echo {
@@ -773,15 +771,15 @@ mod tests {
         .unwrap();
         bus.add(Box::new(Echo::default())).unwrap();
         bus.add(Box::new(Echo::default())).unwrap();
-        assert_eq!(
-            bus.add(Box::new(Echo::default())),
-            Err(String::from("no interrupt line left for virtio-echo"))
-        );
         assert!(bus.polled());
         assert_eq!(
-            bus.linux_cmdline(),
-            "virtio_mmio.device=4K@0xfeb00000:5 virtio_mmio.device=4K@0xfeb01000:9 \
-             virtio_mmio.device=4K@0xfeb02000:10 virtio_mmio.device=4K@0xfeb03000:11"
+            bus.windows(),
+            [
+                (0xfeb0_0000, 16),
+                (0xfeb0_1000, 17),
+                (0xfeb0_2000, 18),
+                (0xfeb0_3000, 19)
+            ]
         );
         assert_eq!(bus.read(0xfeb0_1000, 4), Some(u64::from(MAGIC)));
         assert_eq!(bus.read(0xfeb0_3008, 4), Some(42));
@@ -802,9 +800,18 @@ mod tests {
         );
         assert_eq!(bus.take_note(), None);
         let lines: Vec<(u8, bool)> = bus.irqs().collect();
-        assert_eq!(lines, [(5, false), (9, true), (10, false), (11, false)]);
+        assert_eq!(lines, [(16, false), (17, true), (18, false), (19, false)]);
         // No console among them.
         assert_eq!(bus.take_line(), None);
+        // Eight lines, eight devices.
+        for _ in 4..8 {
+            bus.add(Box::new(Echo::default())).unwrap();
+        }
+        assert_eq!(
+            bus.add(Box::new(Echo::default())),
+            Err(String::from("no interrupt line left for virtio-echo"))
+        );
+        assert_eq!(bus.windows().last(), Some(&(0xfeb0_7000, 23)));
     }
 
     #[test]

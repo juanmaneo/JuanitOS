@@ -369,6 +369,9 @@ hv-linux|hv-linux-shot|hv-linux-smp|hv-linux-disk|hv-linux-net)
 			'guest> vda: wrote, flushed, remounted and read back: written through virtio-blk'; do
 			grep -qF "$want" "$log" || { echo "$mode: missing: $want"; exit 1; }
 		done
+		# Found in the DSDT, interrupting on level-triggered I/O APIC lines.
+		grep -q 'guest> *16: *[1-9][0-9]* *IO-APIC *16-fasteoi *virtio0' "$log" || \
+			{ echo "$mode: no virtio interrupts on I/O APIC line 16"; exit 1; }
 		echo "$mode: Linux used its virtio disk (ext4 read, write, read back) and hvc0"
 		exit 0
 	fi

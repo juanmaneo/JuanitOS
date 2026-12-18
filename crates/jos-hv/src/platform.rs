@@ -24,9 +24,10 @@
 //! Every other port is an empty ISA bus: reads are all ones, writes
 //! vanish (port 0x80, the POST-code and delay port, among them). The
 //! same goes for the rest of physical memory above RAM, but for the
-//! [`virtio`] devices from [`virtio::MMIO_BASE`] on: elsewhere a probe
-//! (say, of a chipset register the kernel knows from real hardware)
-//! reads all ones, which drivers take for "nothing here".
+//! [`crate::virtio`] devices from [`crate::virtio::MMIO_BASE`] on (their
+//! lines are I/O APIC pins 16 and up): elsewhere a probe (say, of a
+//! chipset register the kernel knows from real hardware) reads all ones,
+//! which drivers take for "nothing here".
 
 use alloc::string::String;
 
@@ -37,7 +38,7 @@ use crate::pit::{Pit, PIT_HZ};
 use crate::pm::{Pm, PM_TIMER_HZ};
 use crate::rtc::{DateTime, Rtc};
 use crate::uart::Uart;
-use crate::virtio::{self, Devices, GuestRam};
+use crate::virtio::{Devices, GuestRam};
 
 pub const COM1: u16 = 0x3f8;
 pub const DEBUGCON: u16 = 0xe9;
@@ -252,9 +253,7 @@ impl Platform {
     /// Interrupt lines that are levels follow their device.
     fn sync(&mut self) {
         self.irqs.set_irq(COM1_IRQ, self.uart.irq());
-        let lines: [Option<(u8, bool)>; virtio::IRQS.len()] =
-            core::array::from_fn(|i| self.virtio.irqs().nth(i));
-        for (irq, level) in lines.into_iter().flatten() {
+        for (irq, level) in self.virtio.irqs() {
             self.irqs.set_irq(irq, level);
         }
     }
@@ -592,13 +591,14 @@ mod tests {
         use alloc::boxed::Box;
 
         let mut p = pc();
-        for (port, v) in [(0x20, 0x11), (0x21, 0x30), (0x21, 4), (0x21, 1), (0x21, 0)] {
-            p.write(port, 1, v, 0);
-        }
+        // The local APIC on, I/O APIC pin 16 level-triggered, vector 0x41.
+        p.mmio_write(0xfee0_00f0, 4, 0x1ff, 0);
+        p.mmio_write(0xfec0_0000, 4, 0x30, 0);
+        p.mmio_write(0xfec0_0010, 4, 0xa041, 0);
         let mut devices = Devices::new();
         devices.add(Box::new(Console::new())).unwrap();
         p.attach(devices);
-        let base = virtio::MMIO_BASE;
+        let base = crate::virtio::MMIO_BASE;
         assert_eq!(p.mmio_read(base, 4, 0), 0x7472_6976);
         assert_eq!(p.mmio_read(base + 8, 4, 0), 3);
         // The driver's start-up, with the transmit queue at 0x4000.
@@ -627,14 +627,15 @@ mod tests {
         tx.chain(&mut ram, 0, &[(0x8000, 4, false)]);
         p.mmio_write(base + 0x50, 4, 1, 0);
         p.service(&mut ram);
-        // Line 5 rose.
+        // Line 16 rose.
         assert!(p.interrupt_pending());
-        assert_eq!(p.acknowledge(), Some(0x35));
+        assert_eq!(p.acknowledge(), Some(0x41));
         assert_eq!(p.take_output(), Some(Ok(String::from("hi"))));
         assert_eq!(p.take_output(), None);
+        // Acknowledged in the device, then the EOI: it stays quiet.
         p.mmio_write(base + 0x64, 4, 1, 0);
-        p.write(0x20, 1, 0x20, 0);
         p.service(&mut ram);
+        p.mmio_write(0xfee0_00b0, 4, 0, 0);
         assert!(!p.interrupt_pending());
         // A buffer outside guest RAM breaks the device, and says so.
         tx.chain(&mut ram, 1, &[(0x10_0000, 4, false)]);

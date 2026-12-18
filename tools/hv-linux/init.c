@@ -7,10 +7,9 @@
  *
  * - The modules in /modules (uefi-test.sh copies virtio_mmio and
  *   virtio_net there with what they need, named <n>-<module>.ko* in
- *   load order) are loaded with the parameters the kernel command line
- *   has for them, as modprobe would: distribution kernels build
- *   virtio_mmio as a module, and the kernel itself does not hand
- *   `virtio_mmio.device=` to a module loaded later.
+ *   load order) are loaded, as udev would: distribution kernels build
+ *   virtio_mmio as a module, which then binds the devices ACPI
+ *   described (LNRO0005 in the DSDT).
  * - hvc0 (virtio-console) gets a line of its own.
  * - /dev/vda (virtio-blk), if there is one, is mounted (ext4), its
  *   /signature printed, a file written, the file system unmounted, the
@@ -172,35 +171,12 @@ static void put_uint(struct text* t, unsigned long long v) {
   put(t, digits + i, sizeof digits - i);
 }
 
-/* The `<name>.<param>` words of `cmdline`, without `<name>.`. */
-static void module_params(const char* cmdline, const char* name,
-                          struct text* params) {
-  size_t len = strlen(name);
-  const char* p = cmdline + strspn(cmdline, " \n");
-
-  while ('\0' != *p) {
-    size_t word = strcspn(p, " \n");
-
-    if (word > len + 1 && 0 == strncmp(p, name, len) && '.' == p[len]) {
-      if (0 != params->len) {
-        put_str(params, " ");
-      }
-      put(params, p + len + 1, word - len - 1);
-    }
-    p += word;
-    p += strspn(p, " \n");
-  }
-}
-
-static void load_module(const char* file, const char* cmdline) {
+static void load_module(const char* file) {
   char path_buf[TEXT_MAX];
   char name_buf[NAME_MAX_LEN];
-  char params_buf[TEXT_MAX];
   struct text path = text_in(path_buf, sizeof path_buf);
   struct text name_text = text_in(name_buf, sizeof name_buf);
-  struct text params_text = text_in(params_buf, sizeof params_buf);
   const char* name = name_buf;
-  const char* params = params_buf;
   const char* start = strchr(file, '-');
   unsigned int flags;
   long ret;
@@ -210,18 +186,17 @@ static void load_module(const char* file, const char* cmdline) {
   put(&name_text, start, strcspn(start, "."));
   put_str(&path, MODULES "/");
   put_str(&path, file);
-  module_params(cmdline, name, &params_text);
   fd = open(path_buf, O_RDONLY | O_CLOEXEC);
   if (fd < 0) {
     say("module %s: %s\n", name, strerror(errno));
     return;
   }
   flags = NULL == strstr(file, ".ko.") ? 0 : MODULE_INIT_COMPRESSED_FILE;
-  ret = syscall(SYS_finit_module, fd, params, flags);
+  ret = syscall(SYS_finit_module, fd, "", flags);
   if (0 != ret && EEXIST != errno) {
     say("module %s: %s\n", name, strerror(errno));
   } else {
-    say("module %s loaded%s%s\n", name, '\0' == params[0] ? "" : ": ", params);
+    say("module %s loaded\n", name);
   }
   (void)close(fd);
 }
@@ -230,12 +205,12 @@ static int is_module(const struct dirent* d) {
   return NULL != strstr(d->d_name, ".ko");
 }
 
-static void load_modules(const char* cmdline) {
+static void load_modules() {
   struct dirent** list = NULL;
   int count = scandir(MODULES, &list, is_module, alphasort);
 
   for (int i = 0; i < count; i++) {
-    load_module(list[i]->d_name, cmdline);
+    load_module(list[i]->d_name);
     free(list[i]);
   }
   free((void*)list);
@@ -506,7 +481,7 @@ int main() {
   if (read_text("/proc/cmdline", cmdline, sizeof cmdline) < 0) {
     cmdline[0] = '\0';
   }
-  load_modules(cmdline);
+  load_modules();
   console_test();
   disk_test();
   if (NULL != strstr(cmdline, "jostest=net")) {
