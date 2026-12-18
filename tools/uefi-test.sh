@@ -14,6 +14,9 @@
 #                                      # guest (needs KVM: VT-x/AMD-V cannot be emulated)
 #   tools/uefi-test.sh hv-shot         # same without the exit device, to capture the screen
 #   tools/uefi-test.sh hv-guest        # jos-hv with tools/hv-guest.asm as EFI/JUANITOS/GUEST.BIN
+#   tools/uefi-test.sh hv-linux [K]    # jos-hv boots Linux kernel K (default: the host's
+#                                      # newest /boot/vmlinuz-*), tools/hv-linux/init.c as /init
+#   tools/uefi-test.sh hv-linux-shot [K] # same without the exit device, to capture the screen
 #   tools/uefi-test.sh boot-hv         # jos-boot's menu -> "Hypervisor kernel" -> jos-hv
 #   tools/uefi-test.sh build           # just (re)build the .efi files and images
 #
@@ -227,6 +230,34 @@ boot-hv)
 	grep -q 'guest> Hello from a real-mode guest' "$log" || \
 		{ echo "boot-hv: the guest did not run"; exit 1; }
 	echo "boot-hv: jos-boot chain-loaded jos-hv and the guest halted" ;;
+hv-linux|hv-linux-shot)
+	mode=$1
+	[ -w /dev/kvm ] || { echo "$mode needs KVM (/dev/kvm)"; exit 1; }
+	[ -f "$uefi/jos-hv.efi" ] || build
+	# Default: the host's newest kernel.
+	kernel=${2:-$(printf '%s\n' /boot/vmlinuz-* | sort -V | tail -n 1)}
+	[ -n "$kernel" ] && [ -r "$kernel" ] || { echo "$mode: no readable Linux kernel (pass one)"; exit 1; }
+	command -v musl-gcc >/dev/null || { echo "$mode: needs musl-gcc for /init"; exit 1; }
+	root="$out/hv-linux-root"
+	rm -rf "$root"
+	mkdir -p "$root/dev"
+	musl-gcc -static -Os -s -o "$root/init" "$here/tools/hv-linux/init.c"
+	(cd "$root" && find . | cpio -o -H newc -R 0:0 --quiet | gzip -9) > "$out/INITRD"
+	fat_image "$out/hv-linux.img" 64 \
+		"$uefi/jos-hv.efi=EFI/BOOT/BOOTX64.EFI" \
+		"$kernel=EFI/JUANITOS/GUEST/VMLINUZ" \
+		"$out/INITRD=EFI/JUANITOS/GUEST/INITRD"
+	echo "$mode: $kernel"
+	if [ "$mode" = hv-linux-shot ]; then
+		RUN_MEM=1024 run hv-linux-shot 60 -drive format=raw,file="$out/hv-linux.img"
+		exit 0
+	fi
+	RUN_MEM=1024 run hv-linux 120 -drive format=raw,file="$out/hv-linux.img" \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04
+	[ "$qemu_status" -eq 33 ] || { echo "hv-linux: kernel reported failure (qemu exit $qemu_status)"; exit 1; }
+	grep -q 'guest> Hello from Linux userspace on JuanitOS hv' "$log" || \
+		{ echo "hv-linux: Linux did not reach userspace"; exit 1; }
+	echo "hv-linux: Linux booted to userspace and halted" ;;
 *)
-	sed -n 2,19p "$0"; exit 2 ;;
+	sed -n 2,22p "$0"; exit 2 ;;
 esac
