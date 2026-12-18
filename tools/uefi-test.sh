@@ -242,17 +242,26 @@ hv-shadow)
 		{ echo "hv-shadow: shadow paging was not used without NPT"; exit 1; }
 	grep -q 'guest> Long mode: 64-bit code, EFER.LMA set' "$log" || \
 		{ echo "hv-shadow: the guest did not reach long mode"; exit 1; }
+	# tools/hv-paging.asm checks 32-bit and PAE paging: first with nested
+	# paging (the CPU's answers), then on shadow tables forced by the
+	# PAGING file.
+	nasm -f bin -o "$out/PAGING.BIN" "$here/tools/hv-paging.asm"
 	printf 'shadow\n' > "$out/PAGING"
+	fat_image "$out/hv-paging.img" 4 "$uefi/jos-hv.efi=EFI/BOOT/BOOTX64.EFI" \
+		"$out/PAGING.BIN=EFI/JUANITOS/GUEST.BIN"
 	fat_image "$out/hv-shadow.img" 4 "$uefi/jos-hv.efi=EFI/BOOT/BOOTX64.EFI" \
-		"$out/PAGING=EFI/JUANITOS/PAGING"
-	run hv-shadow-forced 30 -drive format=raw,file="$out/hv-shadow.img" \
-		-device isa-debug-exit,iobase=0xf4,iosize=0x04
-	[ "$qemu_status" -eq 33 ] || { echo "hv-shadow: forced run failed (qemu exit $qemu_status)"; exit 1; }
+		"$out/PAGING.BIN=EFI/JUANITOS/GUEST.BIN" "$out/PAGING=EFI/JUANITOS/PAGING"
+	for name in hv-paging-nested hv-paging-shadow; do
+		img=$out/hv-paging.img
+		[ "$name" = hv-paging-nested ] || img=$out/hv-shadow.img
+		run "$name" 30 -drive format=raw,file="$img" \
+			-device isa-debug-exit,iobase=0xf4,iosize=0x04
+		[ "$qemu_status" -eq 33 ] || { echo "$name: kernel reported failure (qemu exit $qemu_status)"; exit 1; }
+		grep -q 'guest> Paging tests passed' "$log" || { echo "$name: the paging tests failed"; exit 1; }
+	done
 	grep -q 'guest: virtual CPU on AMD-V with shadow paging' "$log" || \
 		{ echo "hv-shadow: EFI/JUANITOS/PAGING did not force shadow paging"; exit 1; }
-	grep -q 'guest> Long mode: 64-bit code, EFER.LMA set' "$log" || \
-		{ echo "hv-shadow: the forced guest did not reach long mode"; exit 1; }
-	echo "hv-shadow: the guest went from real to long mode on shadow tables, without NPT and forced" ;;
+	echo "hv-shadow: real to long mode without NPT; 32-bit and PAE paging tests pass, nested and shadow" ;;
 boot-hv)
 	[ -w /dev/kvm ] || { echo "boot-hv needs KVM (/dev/kvm)"; exit 1; }
 	[ -f "$uefi/jos-boot.efi" ] && [ -f "$uefi/jos-hv.efi" ] || build
