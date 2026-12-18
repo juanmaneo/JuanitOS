@@ -17,12 +17,15 @@
 #   tools/uefi-test.sh hv-guest        # jos-hv with tools/hv-guest.asm as EFI/JUANITOS/GUEST.BIN
 #   tools/uefi-test.sh hv-shadow       # hv with shadow paging: on a CPU without NPT/EPT
 #                                      # (-cpu host,-npt), then forced by EFI/JUANITOS/PAGING
+#   tools/uefi-test.sh hv-sched        # eight tools/hv-sched.asm VMs on 2 CPUs (EFI/JUANITOS/VMS):
+#                                      # preemption, blocking in hlt, work stealing
 #   tools/uefi-test.sh hv-linux [K]    # jos-hv boots Linux kernel K (default: the host's
 #                                      # newest /boot/vmlinuz-*), tools/hv-linux/init.c as /init
 #   tools/uefi-test.sh hv-linux-shot [K] # same without the exit device, to capture the screen
 #                                      # (RUN_SMP=4 RUN_MEM=2048 for four VMs)
 #   tools/uefi-test.sh hv-linux-smp [K]  # same on 4 CPUs: four Linux VMs at once
 #   tools/uefi-test.sh hv-linux-shadow [K] # hv-linux with shadow paging (-cpu host,-npt)
+#   tools/uefi-test.sh hv-linux-sched [K] # four Linux VMs sharing 2 CPUs
 #   tools/uefi-test.sh boot-hv         # jos-boot's menu -> "Hypervisor kernel" -> jos-hv
 #   tools/uefi-test.sh mac             # the Intel Mac ESP layout (docs/mac.md): jos-boot only
 #                                      # at System/Library/CoreServices/boot.efi, no BOOTX64
@@ -259,6 +262,32 @@ hv-shadow)
 	grep -q 'guest: virtual CPU on AMD-V with shadow paging' "$log" || \
 		{ echo "hv-shadow: EFI/JUANITOS/PAGING did not force shadow paging"; exit 1; }
 	echo "hv-shadow: real to long mode without NPT; 32-bit and PAE paging tests pass, nested and shadow" ;;
+hv-sched)
+	[ -w /dev/kvm ] || { echo "hv-sched needs KVM (/dev/kvm)"; exit 1; }
+	[ -f "$uefi/jos-hv.efi" ] || build
+	nasm -f bin -o "$out/SCHED.BIN" "$here/tools/hv-sched.asm"
+	printf '# tools/uefi-test.sh hv-sched\nvms 8\nslice 10\n' > "$out/VMS"
+	fat_image "$out/hv-sched.img" 4 \
+		"$uefi/jos-hv.efi=EFI/BOOT/BOOTX64.EFI" \
+		"$out/SCHED.BIN=EFI/JUANITOS/GUEST.BIN" \
+		"$out/VMS=EFI/JUANITOS/VMS"
+	RUN_SMP=2 RUN_MEM=512 run hv-sched 60 -drive format=raw,file="$out/hv-sched.img" \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04
+	[ "$qemu_status" -eq 33 ] || { echo "hv-sched: kernel reported failure (qemu exit $qemu_status)"; exit 1; }
+	grep -q '^Scheduler: 8 VM(s) on 2 processor(s)' "$log" || \
+		{ echo "hv-sched: the scheduler did not take 8 VMs on 2 processors"; exit 1; }
+	[ "$(grep -c '^vm[0-7]> done after 300 ticks' "$log")" -eq 8 ] || \
+		{ echo "hv-sched: not every VM finished"; exit 1; }
+	# Without preemption a processor would run its first VM to the end
+	# before starting the next: every VM must have started before any
+	# finished.
+	last_start=$(grep -n '^vm[0-7]> spinning' "$log" | tail -n 1 | cut -d: -f1)
+	first_end=$(grep -n '^vm[0-7]> done' "$log" | head -n 1 | cut -d: -f1)
+	[ "$(grep -c '^vm[0-7]> spinning' "$log")" -eq 8 ] && [ "$last_start" -lt "$first_end" ] || \
+		{ echo "hv-sched: a VM finished before every VM had started"; exit 1; }
+	[ "$(grep -cE '^vm[0-7]: halted after .* [1-9][0-9]* waits?, [1-9][0-9]* preemptions?' "$log")" -eq 8 ] || \
+		{ echo "hv-sched: some VM was never preempted or never waited"; exit 1; }
+	echo "hv-sched: eight VMs shared two CPUs (preempted, blocked in hlt) and halted" ;;
 boot-hv)
 	[ -w /dev/kvm ] || { echo "boot-hv needs KVM (/dev/kvm)"; exit 1; }
 	[ -f "$uefi/jos-boot.efi" ] && [ -f "$uefi/jos-hv.efi" ] || build
@@ -312,7 +341,7 @@ mac)
 	grep -q 'guest> Hello from a real-mode guest' "$log" || \
 		{ echo "mac: the guest did not run"; exit 1; }
 	echo "mac: CoreServices/boot.efi (jos-boot) chain-loaded EFI/FREEBSD/LOADER.EFI" ;;
-hv-linux|hv-linux-shot|hv-linux-smp|hv-linux-shadow)
+hv-linux|hv-linux-shot|hv-linux-smp|hv-linux-shadow|hv-linux-sched)
 	mode=$1
 	[ -w /dev/kvm ] || { echo "$mode needs KVM (/dev/kvm)"; exit 1; }
 	[ -f "$uefi/jos-hv.efi" ] || build
@@ -329,13 +358,28 @@ hv-linux|hv-linux-shot|hv-linux-smp|hv-linux-shadow)
 	# interrupt controllers it found (one VM's: four would crowd the
 	# serial line).
 	verbose=loglevel=7
-	[ "$mode" != hv-linux-smp ] || verbose=
+	case $mode in hv-linux-smp|hv-linux-sched) verbose= ;; esac
 	echo "$verbose" > "$out/CMDLINE"
 	fat_image "$out/hv-linux.img" 64 \
 		"$uefi/jos-hv.efi=EFI/BOOT/BOOTX64.EFI" \
 		"$kernel=EFI/JUANITOS/GUEST/VMLINUZ" \
 		"$out/INITRD=EFI/JUANITOS/GUEST/INITRD" \
 		"$out/CMDLINE=EFI/JUANITOS/GUEST/CMDLINE"
+	if [ "$mode" = hv-linux-sched ]; then
+		printf 'vms 4\n' > "$out/VMS"
+		mcopy -i "$out/hv-linux.img" -o "$out/VMS" ::EFI/JUANITOS/VMS
+		RUN_SMP=2 RUN_MEM=2048 run hv-linux-sched 180 -drive format=raw,file="$out/hv-linux.img" \
+			-device isa-debug-exit,iobase=0xf4,iosize=0x04
+		[ "$qemu_status" -eq 33 ] || { echo "hv-linux-sched: kernel reported failure (qemu exit $qemu_status)"; exit 1; }
+		grep -q '^Scheduler: 4 VM(s) on 2 processor(s)' "$log" || \
+			{ echo "hv-linux-sched: the scheduler did not take 4 VMs on 2 processors"; exit 1; }
+		[ "$(grep -c '^vm[0-3]> Hello from Linux userspace on JuanitOS hv' "$log")" -eq 4 ] || \
+			{ echo "hv-linux-sched: not every Linux VM reached userspace"; exit 1; }
+		[ "$(grep -c '^vm[0-3]> LOC: *[1-9][0-9]* *Local timer' "$log")" -eq 4 ] || \
+			{ echo "hv-linux-sched: not every Linux VM ran on its local APIC timer"; exit 1; }
+		echo "hv-linux-sched: four Linux VMs on two CPUs booted to userspace and halted"
+		exit 0
+	fi
 	echo "$mode: $kernel"
 	if [ "$mode" = hv-linux-shot ]; then
 		RUN_MEM=${RUN_MEM:-1024} run hv-linux-shot 60 -drive format=raw,file="$out/hv-linux.img"
@@ -375,5 +419,5 @@ hv-linux|hv-linux-shot|hv-linux-smp|hv-linux-shadow)
 	done
 	echo "$mode: Linux booted to userspace on its APICs and halted" ;;
 *)
-	sed -n 2,30p "$0"; exit 2 ;;
+	sed -n 2,32p "$0"; exit 2 ;;
 esac
