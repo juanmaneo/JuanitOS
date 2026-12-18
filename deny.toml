@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # cargo-deny policy, checked by `cargo xtask security-audit` (and so by
-# `cargo xtask ci`) on the three workspaces: the host one, crates/jos-boot
-# and crates/jos-firewall. cargo-audit runs alongside on the same lockfiles.
+# `cargo xtask ci`) on every workspace: the host one, the UEFI crates and
+# crates/jos-hv/fuzz. cargo-audit runs alongside on the same lockfiles.
 
 [graph]
 # Every optional feature (jos-fwcfg's serde, jos-gfx's png, ...) is shipped
@@ -18,8 +18,10 @@ ignore = []
 [licenses]
 # Everything must be compatible with JuanitOS' BSD-3-Clause (LICENSE).
 # MPL-2.0 is file-level copyleft: ucs2 (pulled in by uefi) stays MPL-2.0.
-allow = ["Apache-2.0", "BSD-3-Clause", "MIT", "MPL-2.0", "Unicode-3.0"]
-# One policy for three workspaces: a license only one of them uses is fine.
+# NCSA (BSD-like) is libFuzzer's, linked into the never-shipped fuzz targets
+# only; it is not an exception because the other workspaces never meet it.
+allow = ["Apache-2.0", "BSD-3-Clause", "MIT", "MPL-2.0", "NCSA", "Unicode-3.0"]
+# One policy for every workspace: a license only one of them uses is fine.
 unused-allowed-license = "allow"
 
 [bans]

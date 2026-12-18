@@ -16,6 +16,7 @@ path = [
     ".shellcheck-version",
     "Cargo.lock",
     "crates/*/Cargo.lock",
+    "crates/*/fuzz/Cargo.lock",
     "docs/images/*.png",
     "tools/dev/redox-fbuf/trace-*.txt",
 ]
