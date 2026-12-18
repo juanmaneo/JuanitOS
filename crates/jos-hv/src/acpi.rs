@@ -9,6 +9,7 @@
 //!
 //! Checksums are verified; a table that fails one is treated as absent.
 
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -89,6 +90,9 @@ pub fn root_tables(mem: &dyn Memory, rsdp: u64) -> Result<Vec<u64>, String> {
 /// duplicates.
 pub fn madt_apic_ids(table: &[u8]) -> Vec<u32> {
     let mut ids: Vec<u32> = Vec::new();
+    // A table may hold 64 Ki x2APIC entries: `ids.contains` would make
+    // that billions of comparisons.
+    let mut seen = BTreeSet::new();
     let mut at = MADT_ENTRIES;
     while let (Some(&kind), Some(&len)) = (table.get(at), table.get(at + 1)) {
         if len < 2 {
@@ -104,7 +108,7 @@ pub fn madt_apic_ids(table: &[u8]) -> Vec<u32> {
             _ => None,
         };
         if let Some((id, flags)) = found {
-            if flags & ENABLED != 0 && !ids.contains(&id) {
+            if flags & ENABLED != 0 && seen.insert(id) {
                 ids.push(id);
             }
         }
@@ -324,5 +328,20 @@ mod tests {
         h[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
         put(&mut mem, 0, &h);
         assert_eq!(read_table(&mem, 0), None);
+    }
+
+    #[test]
+    fn the_largest_madt() {
+        // 1 MiB of distinct x2APIC entries, then one repeated: with a
+        // quadratic dedupe this took billions of comparisons.
+        let count = (MAX_TABLE_LEN as usize - MADT_ENTRIES) / 16;
+        let mut body = vec![0u8; 8];
+        for id in 0..count as u32 - 1 {
+            body.extend_from_slice(&x2apic(id, 1));
+        }
+        body.extend_from_slice(&x2apic(7, 1));
+        let ids = madt_apic_ids(&table(MADT_SIGNATURE, &body));
+        assert_eq!(ids.len(), count - 1);
+        assert!(ids.iter().copied().eq(0..count as u32 - 1));
     }
 }
