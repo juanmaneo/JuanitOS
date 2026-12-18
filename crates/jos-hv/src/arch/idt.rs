@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! The interrupt descriptor table. Exceptions (vectors 0..32) print the
 //! register state and halt: a fault in the hypervisor is fatal, and the
-//! dump is what debugging it starts from. The host timer's interrupt is
-//! only acknowledged: it exists to wake the processor or end a guest's
-//! run (see [`super::timer`]). Other hardware interrupts are
+//! dump is what debugging it starts from. The host timer's interrupt and
+//! the kick between processors are only acknowledged: they exist to wake
+//! the processor or end a guest's run (see [`super::timer`]). Other hardware interrupts are
 //! acknowledged, counted and ignored. Interrupts only arrive where the
 //! kernel lets them in: after a VM exit (see [`crate::vm`]) or in a timer
 //! sleep. All processors share the table.
@@ -218,7 +218,7 @@ impl Frame {
 
 extern "sysv64" fn dispatch(frame: &Frame) {
     let vector = frame.vector();
-    if vector == u64::from(super::timer::VECTOR) {
+    if vector == u64::from(super::timer::VECTOR) || vector == u64::from(super::timer::KICK) {
         super::pic::lapic_eoi();
         return;
     }

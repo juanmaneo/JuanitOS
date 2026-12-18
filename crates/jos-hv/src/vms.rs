@@ -10,8 +10,10 @@
 //! runs it until its slice ends (the host timer forces an exit), it
 //! waits for an interrupt (`hlt`) or it ends, tells the scheduler, and
 //! asks again. A processor with nothing to run sleeps until the next
-//! blocked VM's interrupt is due. When every VM has ended, the boot
-//! processor collects their [`Report`]s ([`run_all`]).
+//! blocked VM's interrupt is due, or until another processor kicks it
+//! (an inter-processor interrupt) because a VM waits that it can take.
+//! When every VM has ended, the boot processor collects their
+//! [`Report`]s ([`run_all`]).
 //!
 //! Every VM is behind a lock that the processor running it holds, and a
 //! processor holds at most one at a time: when a VM moves (another
@@ -51,6 +53,8 @@ const AP_STACK_BYTES: usize = 256 << 10;
 /// CR4.VMXE: each processor turns it on for itself.
 const CR4_VMXE: u64 = 1 << 13;
 const CONFIG_FILE: &CStr16 = uefi::cstr16!("\\EFI\\JUANITOS\\VMS");
+/// ICR: fixed delivery, physical destination, assert.
+const ICR_FIXED: u32 = 1 << 14;
 
 /// A VM, ready to run.
 pub struct Job {
@@ -263,6 +267,8 @@ impl Vm {
 struct Machine {
     sched: SpinLock<Scheduler>,
     vms: Vec<SpinLock<Vm>>,
+    /// The local APIC ID of each processor the scheduler numbers.
+    ids: Vec<u32>,
 }
 
 /// Run what the scheduler says on this processor until every VM has
@@ -273,13 +279,17 @@ fn cpu_loop(m: &Machine, host: &HostCpu) {
     let mut loaded: Option<(usize, Guard<'_, Vm>)> = None;
     let mut back: Option<(usize, u64, Yield)> = None;
     loop {
-        let pick = {
+        let (pick, kick) = {
             let mut sched = m.sched.lock();
             if let Some((vm, ran, how)) = back.take() {
                 sched.put(cpu, vm, ran, how);
             }
-            sched.pick(cpu, cpu::rdtsc())
+            let pick = sched.pick(cpu, cpu::rdtsc());
+            (pick, sched.kick())
         };
+        if let Some(id) = kick.and_then(|k| m.ids.get(k)) {
+            pic::send_ipi(*id, ICR_FIXED | u32::from(timer::KICK));
+        }
         let next = match pick {
             Pick::Run { vm, .. } => Some(vm),
             _ => None,
@@ -292,7 +302,7 @@ fn cpu_loop(m: &Machine, host: &HostCpu) {
         let (index, until) = match pick {
             Pick::Done => break,
             Pick::Idle { until } => {
-                timer.sleep_until(until);
+                timer.nap(until);
                 continue;
             }
             Pick::Run { vm, until } => (vm, until),
@@ -390,6 +400,9 @@ pub fn run_all(
     let machine: &'static Machine = Box::leak(Box::new(Machine {
         sched: SpinLock::new(sched),
         vms,
+        ids: core::iter::once(pic::apic_id())
+            .chain(others.iter().copied())
+            .collect(),
     }));
 
     let env = Env {

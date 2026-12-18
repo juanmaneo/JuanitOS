@@ -28,7 +28,10 @@
 //! A processor whose queue has nothing runnable steals the next VM of
 //! the busiest queue that has one waiting (work stealing); with nothing
 //! to steal either, it sleeps until its first blocked VM's deadline (and
-//! looks again a slice later while other processors have VMs).
+//! looks again a slice later while other processors have VMs). When a VM
+//! waits in a queue that an idle processor could take it from,
+//! [`Scheduler::kick`] names that processor, for the kernel to wake it
+//! with an inter-processor interrupt.
 //!
 //! A processor reports how its VM came back ([`Scheduler::put`]) and asks
 //! what to do next ([`Scheduler::pick`]); both happen under one lock in
@@ -139,6 +142,8 @@ struct Cpu {
     /// The queue's virtual clock: the virtual time of the VMs it ran,
     /// never going back. Wake-ups and migrations are placed against it.
     vclock: u64,
+    /// It was told to sleep and has not asked again (nor been kicked).
+    idle: bool,
 }
 
 /// The run queues of every processor.
@@ -248,7 +253,10 @@ impl Scheduler {
             self.raise_vclock(cpu, first.vtime);
         }
         self.wake(cpu, now);
-        let last = self.cpus.get_mut(cpu).and_then(|c| c.last.take());
+        let last = self.cpus.get_mut(cpu).and_then(|c| {
+            c.idle = false;
+            c.last.take()
+        });
         let chosen = self.next_in(cpu).or_else(|| self.steal(cpu));
         let Some(vm) = chosen else {
             return self.idle(cpu, now);
@@ -315,9 +323,35 @@ impl Scheduler {
             .map(|(i, _)| i)
     }
 
-    /// Take the next VM of the busiest queue that has one waiting (any
-    /// queue of an offline processor counts as waiting).
+    /// An idle processor that could take a VM waiting in another queue,
+    /// if any: wake it up. It counts as busy from now on, until it asks
+    /// what to do again, so it is named once.
+    pub fn kick(&mut self) -> Option<usize> {
+        let cpu = (0..self.cpus.len()).find(|cpu| {
+            self.cpus.get(*cpu).is_some_and(|c| c.idle) && self.victim(*cpu).is_some()
+        })?;
+        self.cpus.get_mut(cpu).map(|c| {
+            c.idle = false;
+            cpu
+        })
+    }
+
+    /// Take the next VM of the busiest queue that has one waiting.
     fn steal(&mut self, cpu: usize) -> Option<usize> {
+        let (from, vm) = self.victim(cpu)?;
+        let (src, dst) = (self.vclock(from), self.vclock(cpu));
+        self.vms.get_mut(vm).map(|e| {
+            e.vtime = e.vtime.saturating_sub(src).saturating_add(dst);
+            e.home = cpu;
+            e.stats.migrations += 1;
+            vm
+        })
+    }
+
+    /// The queue `cpu` would steal from and the VM it would take: the
+    /// next of the busiest queue with one waiting (any queue of an
+    /// offline processor counts as waiting).
+    fn victim(&self, cpu: usize) -> Option<(usize, usize)> {
         // (queue, its active VMs, the VM to take)
         let mut best: Option<(usize, usize, usize)> = None;
         for (from, c) in self.cpus.iter().enumerate() {
@@ -335,20 +369,17 @@ impl Scheduler {
                 best = Some((from, active, vm));
             }
         }
-        let (from, _, vm) = best?;
-        let (src, dst) = (self.vclock(from), self.vclock(cpu));
-        self.vms.get_mut(vm).map(|e| {
-            e.vtime = e.vtime.saturating_sub(src).saturating_add(dst);
-            e.home = cpu;
-            e.stats.migrations += 1;
-            vm
-        })
+        best.map(|(from, _, vm)| (from, vm))
     }
 
-    fn idle(&self, cpu: usize, now: u64) -> Pick {
+    fn idle(&mut self, cpu: usize, now: u64) -> Pick {
         if self.vms.iter().all(|e| e.state == State::Finished) {
             return Pick::Done;
         }
+        self.cpus
+            .get_mut(cpu)
+            .into_iter()
+            .for_each(|c| c.idle = true);
         // Others may get more than they can run: look again in a slice.
         let poll = self
             .vms
@@ -641,6 +672,28 @@ mod tests {
         // Back on cpu 0 vm 0 is alone: no slice.
         s.put(0, 0, 10, Yield::Preempted);
         assert_eq!(run(&mut s, 0, 1010), (0, u64::MAX));
+    }
+
+    #[test]
+    fn idle_processors_are_kicked_when_a_vm_waits() {
+        let mut s = Scheduler::new(2, SLICE);
+        s.add(DEFAULT_WEIGHT);
+        s.add(DEFAULT_WEIGHT);
+        assert_eq!(s.kick(), None);
+        // cpu 1's VM blocks: cpu 1 idles, cpu 0 has nothing waiting.
+        assert_eq!(run(&mut s, 1, 0).0, 1);
+        s.put(1, 1, 0, Yield::Blocked(5000));
+        assert_eq!(s.pick(1, 0), Pick::Idle { until: SLICE });
+        assert_eq!(s.kick(), None);
+        // A second VM queues on cpu 0 (cpu 1's sleeper still counts):
+        // cpu 1 is kicked, once, and takes the one that waits longest.
+        s.add(DEFAULT_WEIGHT);
+        assert_eq!(s.home(2), Some(0));
+        assert_eq!(run(&mut s, 0, 0).0, 0);
+        assert_eq!(s.kick(), Some(1));
+        assert_eq!(s.kick(), None);
+        assert_eq!(run(&mut s, 1, 10), (2, 5000));
+        assert_eq!(s.kick(), None);
     }
 
     #[test]

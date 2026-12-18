@@ -21,6 +21,10 @@ use super::pic::{self, Apic};
 use crate::cpu;
 
 pub const VECTOR: u8 = 0xf0;
+/// The inter-processor interrupt that wakes an idle processor (work
+/// waits for it): like the timer's, it only ends a [`Timer::nap`] or a
+/// guest's run.
+pub const KICK: u8 = 0xf1;
 /// Spurious-interrupt vector: the APIC sends it without wanting an EOI.
 pub const SPURIOUS: u8 = 0xff;
 
@@ -135,21 +139,26 @@ impl Timer {
         }
     }
 
-    /// Wait with the CPU halted until the TSC reaches `deadline`.
-    pub fn sleep_until(&mut self, deadline: u64) {
-        while cpu::rdtsc() < deadline {
-            if KIND.load(Ordering::Relaxed) == NONE {
+    /// Wait with the CPU halted until the TSC reaches `deadline` or an
+    /// interrupt comes (a [`KICK`], one pending since interrupts went
+    /// off included), whichever is first. Without a timer, spin until
+    /// the deadline.
+    pub fn nap(&mut self, deadline: u64) {
+        if KIND.load(Ordering::Relaxed) == NONE {
+            while cpu::rdtsc() < deadline {
                 core::hint::spin_loop();
-                continue;
             }
-            self.arm(Some(deadline));
-            // SAFETY: the IDT handles every vector; `sti; hlt` cannot
-            // miss an interrupt (the one-instruction shadow of `sti`
-            // covers `hlt`), and `cli` restores the kernel's
-            // interrupts-off state. The handler preserves the general
-            // registers; anything else a sysv64 callee may touch is
-            // declared clobbered.
-            unsafe { core::arch::asm!("sti", "hlt", "cli", clobber_abi("sysv64")) };
+            return;
         }
+        if cpu::rdtsc() >= deadline {
+            return;
+        }
+        self.arm(Some(deadline));
+        // SAFETY: the IDT handles every vector; `sti; hlt` cannot miss an
+        // interrupt (the one-instruction shadow of `sti` covers `hlt`),
+        // and `cli` restores the kernel's interrupts-off state. The
+        // handler preserves the general registers; anything else a
+        // sysv64 callee may touch is declared clobbered.
+        unsafe { core::arch::asm!("sti", "hlt", "cli", clobber_abi("sysv64")) };
     }
 }
