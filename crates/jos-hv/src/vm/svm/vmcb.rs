@@ -10,6 +10,8 @@ pub const INTERCEPT_MISC2: u64 = 0x010;
 pub const IOPM_BASE_PA: u64 = 0x040;
 pub const MSRPM_BASE_PA: u64 = 0x048;
 pub const GUEST_ASID: u64 = 0x058;
+/// A byte: what to flush from the TLB at the next VMRUN.
+pub const TLB_CONTROL: u64 = 0x05c;
 pub const V_INTR: u64 = 0x060;
 pub const INTERRUPT_SHADOW: u64 = 0x068;
 pub const EXITCODE: u64 = 0x070;
@@ -35,6 +37,11 @@ pub const EVENT_TYPE_INTR: u64 = 0;
 pub const EVENT_TYPE_EXCEPTION: u64 = 3 << 8;
 pub const EVENT_ERROR_VALID: u64 = 1 << 11;
 pub const EVENT_VALID: u64 = 1 << 31;
+
+// TLB_CONTROL: flush everything; flush this guest's ASID only (with
+// FlushByAsid, CPUID 8000_000A EDX bit 6).
+pub const TLB_FLUSH_ALL: u8 = 1;
+pub const TLB_FLUSH_ASID: u8 = 3;
 
 // INTERCEPT_MISC1 bits.
 pub const INTERCEPT_INTR: u32 = 1 << 0;

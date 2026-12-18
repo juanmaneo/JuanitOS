@@ -17,12 +17,16 @@
 //! Time is the host's TSC. Before every entry the platform catches up
 //! with it, the interrupt its controllers raise is injected (or, if the guest
 //! cannot take it yet, an exit is asked for when it can), and the host
-//! timer is armed for the platform's next event so the guest comes back
-//! in time for it. A `hlt` with interrupts enabled sleeps until then.
-//! The virtio devices do their queues' work in guest memory before
-//! every entry and while the guest sleeps.
+//! timer is armed for the platform's next event, or the end of the
+//! guest's time slice if that comes first, so the guest comes back in
+//! time for either. A `hlt` with interrupts enabled gives the processor
+//! up until the next event ([`Stop::Blocked`]). The virtio devices do
+//! their queues' work in guest memory before every entry and while the
+//! guest waits.
 
+pub mod fpu;
 pub mod guest;
+pub mod host;
 pub mod shadow;
 pub mod svm;
 pub mod vmx;
@@ -45,6 +49,7 @@ use crate::arch::timer::Timer;
 use crate::cpu;
 use crate::mem::{self, PhysMemory};
 use crate::println;
+use crate::vm::host::HostCpu;
 
 /// Can this processor run guests? What was found, for the log. Run on
 /// every processor: the firmware sets each one up on its own.
@@ -154,6 +159,11 @@ pub const GP: u8 = 13;
 pub trait Vcpu {
     fn name(&self) -> &'static str;
     fn regs(&mut self) -> &mut GuestRegs;
+    /// Make `host`, the current processor, the one that runs it: from
+    /// here to [`Vcpu::unload`] it runs there and nowhere else.
+    fn load(&mut self, host: &HostCpu) -> Result<(), String>;
+    /// Let it go from the current processor, so another can load it.
+    fn unload(&mut self) -> Result<(), String>;
     /// Enter the guest; come back at its next exit.
     fn run(&mut self) -> Result<Exit, String>;
     /// Move the guest past the instruction that caused the last exit.
@@ -369,13 +379,26 @@ pub enum Outcome {
     Stopped(String),
 }
 
+/// Why [`run_guest`] came back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stop {
+    /// Its time was up; it can go on.
+    Preempted,
+    /// `hlt` with interrupts enabled: nothing to do before TSC value
+    /// `.0`, when a device of its raises an interrupt.
+    Blocked(u64),
+    Ended(Outcome),
+}
+
 /// Before an entry: bring the platform up to now, hand the guest the
 /// interrupt it is owed (or ask to be told when it can take it), and
-/// make sure the host timer brings us back for the next device event.
+/// make sure the host timer brings us back for the next device event or
+/// at TSC value `until`, whichever comes first.
 fn prepare_entry(
     vcpu: &mut dyn Vcpu,
     platform: &mut Platform,
     timer: &mut Timer,
+    until: u64,
 ) -> Result<(), String> {
     platform.update(cpu::rdtsc());
     if platform.interrupt_pending() && vcpu.ready_for_interrupt() {
@@ -384,7 +407,8 @@ fn prepare_entry(
         }
     }
     vcpu.set_interrupt_window_exit(platform.interrupt_pending())?;
-    timer.arm(platform.next_event());
+    let deadline = platform.next_event().map_or(until, |t| t.min(until));
+    timer.arm((deadline != u64::MAX).then_some(deadline));
     Ok(())
 }
 
@@ -400,27 +424,23 @@ fn service_devices(label: &str, platform: &mut Platform, ram: &mut GuestMemory) 
 }
 
 /// `hlt` with interrupts enabled: the guest waits for its next
-/// interrupt, so the host sleeps until a device raises one.
+/// interrupt: let the devices work, then `None` if one is already
+/// there, else when it comes.
 fn wait_for_interrupt(
     label: &str,
     platform: &mut Platform,
     ram: &mut GuestMemory,
-    timer: &mut Timer,
-) -> Result<(), String> {
-    loop {
-        platform.update(cpu::rdtsc());
-        service_devices(label, platform, ram);
-        if platform.interrupt_pending() {
-            return Ok(());
-        }
-        match platform.next_event() {
-            Some(deadline) => timer.sleep_until(deadline),
-            None => {
-                return Err(String::from(
-                    "the guest waits for an interrupt no device will raise",
-                ))
-            }
-        }
+) -> Result<Option<u64>, String> {
+    platform.update(cpu::rdtsc());
+    service_devices(label, platform, ram);
+    if platform.interrupt_pending() {
+        return Ok(None);
+    }
+    match platform.next_event() {
+        Some(deadline) => Ok(Some(deadline)),
+        None => Err(String::from(
+            "the guest waits for an interrupt no device will raise",
+        )),
     }
 }
 
@@ -506,21 +526,30 @@ fn handle_mmio(
     vcpu.advance(u64::from(insn.len))
 }
 
-/// Run the guest to its end, printing its console output as it comes,
-/// each line after `label`.
+/// The processor's time a guest gets: its timer, and the TSC value it
+/// is to be back by (`u64::MAX`: no limit).
+pub struct Slice<'a> {
+    pub timer: &'a mut Timer,
+    pub until: u64,
+}
+
+/// Run the loaded guest for its `slice`, until it waits for an
+/// interrupt or until its end, printing its console output as it comes,
+/// each line after `label`. At its end, [`finish_guest`].
 pub fn run_guest(
     label: &str,
     vcpu: &mut dyn Vcpu,
     memory: &GuestMemory,
     stats: &mut ExitStats,
     platform: &mut Platform,
-) -> Outcome {
-    let mut msrs = VirtualMsrs::new();
-    let mut timer = Timer::default();
+    msrs: &mut VirtualMsrs,
+    slice: Slice,
+) -> Stop {
+    let Slice { timer, until } = slice;
     let mut ram = *memory;
     let outcome = loop {
         service_devices(label, platform, &mut ram);
-        if let Err(e) = prepare_entry(vcpu, platform, &mut timer) {
+        if let Err(e) = prepare_entry(vcpu, platform, timer, until) {
             break Outcome::Stopped(e);
         }
         let exit = match vcpu.run() {
@@ -545,9 +574,14 @@ pub fn run_guest(
                 vcpu.skip_instruction()
             }
             ExitKind::Hlt if !vcpu.interrupts_enabled() => break Outcome::Halted,
-            ExitKind::Hlt => vcpu
+            ExitKind::Hlt => match vcpu
                 .skip_instruction()
-                .and_then(|()| wait_for_interrupt(label, platform, &mut ram, &mut timer)),
+                .and_then(|()| wait_for_interrupt(label, platform, &mut ram))
+            {
+                Ok(Some(deadline)) => return Stop::Blocked(deadline),
+                Ok(None) => Ok(()),
+                Err(e) => Err(e),
+            },
             ExitKind::Io(io) => match handle_io(vcpu.regs(), io, platform) {
                 Ok(Effect::Reset) => break Outcome::Reset,
                 Ok(Effect::PowerOff) => break Outcome::PoweredOff,
@@ -558,7 +592,7 @@ pub fn run_guest(
                 Ok(Effect::None) => vcpu.skip_instruction(),
                 Err(e) => Err(e),
             },
-            ExitKind::Msr { write } => handle_msr(vcpu, write, &mut msrs, platform),
+            ExitKind::Msr { write } => handle_msr(vcpu, write, msrs, platform),
             ExitKind::Mmio { gpa } => handle_mmio(vcpu, gpa, memory, platform),
             ExitKind::Interrupt => {
                 // Let the host take it: the IDT acknowledges and counts it.
@@ -575,8 +609,16 @@ pub fn run_guest(
         if let Err(e) = step {
             break Outcome::Stopped(e);
         }
+        if cpu::rdtsc() >= until {
+            return Stop::Preempted;
+        }
     };
-    timer.arm(None);
+    Stop::Ended(outcome)
+}
+
+/// After the guest's end: its last console line, the MSRs it looked
+/// for in vain.
+pub fn finish_guest(label: &str, platform: &mut Platform, msrs: &VirtualMsrs) {
     if let Some(line) = platform.flush_console() {
         println!("{label}> {line}");
     }
@@ -588,7 +630,6 @@ pub fn run_guest(
             .collect();
         println!("{label}: MSRs the guest found empty: {}", list.join(" "));
     }
-    outcome
 }
 
 /// `rdmsr`/`wrmsr`: the MSR number is in ecx, the value in edx:eax.

@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: BSD-3-Clause
-//! Intel VT-x: VMX root operation, one VMCS, an EPT over the guest's
-//! memory (2 MiB pages where the CPU has them), and the guest started
-//! with the unrestricted-guest control (so no virtual-8086 trickery: the
-//! CPU runs real-mode code itself, as every Intel core since Westmere
-//! can).
+//! Intel VT-x: VMX root operation on every processor ([`enable`]), a
+//! VMCS per virtual CPU, an EPT over the guest's memory (2 MiB pages
+//! where the CPU has them), and the guest started with the
+//! unrestricted-guest control (so no virtual-8086 trickery: the CPU runs
+//! real-mode code itself, as every Intel core since Westmere can).
 //!
-//! The host side of the VMCS is this kernel as it is when the VM is
-//! created: its GDT/TSS, its IDT, its identity page tables and the exit
-//! stub of [`entry`]. The guest side is a [`StartState`].
+//! The host side of the VMCS is this kernel on the processor the VMCS is
+//! loaded on: its GDT/TSS, its IDT, its identity page tables and the exit
+//! stub of [`entry`], written whenever the virtual CPU moves to another
+//! processor. The guest side is a [`StartState`]. A VMCS is cleared
+//! (VMCLEAR) whenever its virtual CPU leaves a processor, so that
+//! another can load it, and launched again there.
 //!
 //! Interrupts reach the guest through the VM-entry interruption field.
 //! When the guest cannot take one yet, interrupt-window exiting brings
@@ -46,6 +49,7 @@ use self::vmcs::*;
 use crate::arch::gdt;
 use crate::cpu;
 use crate::mem::PhysMemory;
+use crate::vm::host::HostCpu;
 use crate::vm::{self, Exit, ExitKind, GuestMemory, GuestRegs, Leaf, MsrAccess, Vcpu, GP};
 
 /// CR0.NE: VMX needs it set, so the guest only sees it in the shadow.
@@ -66,10 +70,73 @@ const EPT_TRANSLATED: u64 = 1 << 8;
 const AR_L: u64 = 1 << 13;
 const AR_DB: u64 = 1 << 14;
 
-/// What the host looks like when the VM is built.
-pub struct HostState {
-    pub gdt: gdt::Loaded,
-    pub cr3: u64,
+/// Enter VMX operation on this processor: the fixed CR0/CR4 bits, VMXE,
+/// VMXON on the processor's region; then forget any EPT translations
+/// left from before.
+pub fn enable(host: &HostCpu) -> Result<(), String> {
+    // SAFETY: capability MSRs of a VMX-capable CPU (probe() passed).
+    let (basic, cr0_fixed0, cr0_fixed1, cr4_fixed0, cr4_fixed1, ept_caps) = unsafe {
+        (
+            cpu::rdmsr(IA32_VMX_BASIC),
+            cpu::rdmsr(IA32_VMX_CR0_FIXED0),
+            cpu::rdmsr(IA32_VMX_CR0_FIXED1),
+            cpu::rdmsr(IA32_VMX_CR4_FIXED0),
+            cpu::rdmsr(IA32_VMX_CR4_FIXED1),
+            cpu::rdmsr(IA32_VMX_EPT_VPID_CAP),
+        )
+    };
+    // SAFETY: the fixed-bit MSRs say exactly what the CPU wants; the
+    // region is this processor's zeroed page, its revision goes first.
+    unsafe {
+        cpu::write_cr0(ctrl::fixed_cr(cpu::read_cr0(), cr0_fixed0, cr0_fixed1));
+        cpu::write_cr4(ctrl::fixed_cr(
+            cpu::read_cr4() | CR4_VMXE,
+            cr4_fixed0,
+            cr4_fixed1,
+        ));
+        core::ptr::write_volatile(host.area as *mut u32, ctrl::vmcs_revision(basic));
+        vmxon(host.area).map_err(|e| alloc::format!("vmxon: {}", e.describe()))?;
+    }
+    if ept_caps & EPT_CAP_INVEPT != 0 && ept_caps & EPT_CAP_INVEPT_ALL != 0 {
+        // SAFETY: in VMX operation with all-context INVEPT supported.
+        unsafe { invept_all() }.map_err(|e| alloc::format!("invept: {}", e.describe()))?;
+    }
+    Ok(())
+}
+
+/// The host-state fields: this kernel on `host`, the current processor;
+/// its EFER and PAT too when the VMCS switches them (`vmcs_switch`).
+fn write_host_state(host: &HostCpu, vmcs_switch: bool) -> Result<(), String> {
+    w(HOST_CR0, cpu::read_cr0())?;
+    w(HOST_CR3, host.cr3)?;
+    w(HOST_CR4, cpu::read_cr4())?;
+    w(HOST_CS_SEL, u64::from(gdt::CODE))?;
+    for sel in [
+        HOST_SS_SEL,
+        HOST_DS_SEL,
+        HOST_ES_SEL,
+        HOST_FS_SEL,
+        HOST_GS_SEL,
+    ] {
+        w(sel, u64::from(gdt::DATA))?;
+    }
+    w(HOST_TR_SEL, u64::from(gdt::TSS))?;
+    // SAFETY: architectural MSRs.
+    unsafe {
+        w(HOST_FS_BASE, cpu::rdmsr(IA32_FS_BASE))?;
+        w(HOST_GS_BASE, cpu::rdmsr(IA32_GS_BASE))?;
+        w(HOST_SYSENTER_CS, cpu::rdmsr(IA32_SYSENTER_CS))?;
+        w(HOST_SYSENTER_ESP, cpu::rdmsr(IA32_SYSENTER_ESP))?;
+        w(HOST_SYSENTER_EIP, cpu::rdmsr(IA32_SYSENTER_EIP))?;
+        if vmcs_switch {
+            w(HOST_EFER, cpu::rdmsr(IA32_EFER))?;
+            w(HOST_PAT, cpu::rdmsr(IA32_PAT))?;
+        }
+    }
+    w(HOST_TR_BASE, host.gdt.tss_base)?;
+    w(HOST_GDTR_BASE, host.gdt.gdt_base)?;
+    w(HOST_IDTR_BASE, cpu::sidt().base)?;
+    w(HOST_RIP, entry::exit_handler_address())
 }
 
 /// Is VT-x there and usable? Returns what was found, for the log.
@@ -117,6 +184,11 @@ pub fn probe() -> Result<Vec<String>, String> {
 pub struct VmxVcpu {
     regs: GuestRegs,
     memory: GuestMemory,
+    /// The VMCS region.
+    vmcs: u64,
+    /// The processor whose host state the VMCS holds.
+    cpu: Option<usize>,
+    /// Launched since it was last loaded (VMRESUME, not VMLAUNCH).
     launched: bool,
     entry_ctls: u32,
     /// The primary processor-based controls, for the interrupt window.
@@ -131,6 +203,9 @@ pub struct VmxVcpu {
     exit_reason: u32,
     exit_qualification: u64,
     exit_instruction_len: u64,
+    /// EFER and PAT are switched by VMCS controls (not MSR lists), so the
+    /// host's go in the host-state fields.
+    vmcs_switch: bool,
     shadow: Option<VmxShadow>,
 }
 
@@ -161,14 +236,10 @@ fn write_segment(seg: &Segment, sel: u64, base: u64, limit: u64, ar: u64) -> Res
 }
 
 impl VmxVcpu {
-    /// Enter VMX operation, build the EPT and the VMCS, with the guest
-    /// in `start`. The VM is ready to run afterwards.
-    pub fn new(
-        pm: &mut PhysMemory,
-        gm: &GuestMemory,
-        host: &HostState,
-        start: &StartState,
-    ) -> Result<Self, String> {
+    /// Build the EPT and the VMCS, with the guest in `start`, on a
+    /// processor in VMX operation. The VMCS is left cleared, ready to be
+    /// loaded on any processor.
+    pub fn new(pm: &mut PhysMemory, gm: &GuestMemory, start: &StartState) -> Result<Self, String> {
         // SAFETY: capability MSRs of a VMX-capable CPU (probe() passed).
         let (basic, cr0_fixed0, cr0_fixed1, cr4_fixed0, cr4_fixed1) = unsafe {
             (
@@ -185,23 +256,11 @@ impl VmxVcpu {
         let revision = u64::from(ctrl::vmcs_revision(basic));
         let has_true = ctrl::has_true_controls(basic);
 
-        // VMX operation: fixed CR bits, VMXE, then VMXON.
-        // SAFETY: the fixed-bit MSRs say exactly what the CPU wants.
-        unsafe {
-            cpu::write_cr0(ctrl::fixed_cr(cpu::read_cr0(), cr0_fixed0, cr0_fixed1));
-            cpu::write_cr4(ctrl::fixed_cr(
-                cpu::read_cr4() | CR4_VMXE,
-                cr4_fixed0,
-                cr4_fixed1,
-            ));
-        }
-        let vmxon_region = pm.alloc_page()?;
         let vmcs_region = pm.alloc_page()?;
-        // SAFETY: fresh, zeroed, page-aligned pages; the revision goes first.
+        // SAFETY: a fresh, zeroed, page-aligned page; the revision goes
+        // first; this processor is in VMX operation (`enable`).
         unsafe {
-            core::ptr::write_volatile(vmxon_region as *mut u32, revision as u32);
             core::ptr::write_volatile(vmcs_region as *mut u32, revision as u32);
-            vmxon(vmxon_region).map_err(|e| alloc::format!("vmxon: {}", e.describe()))?;
             vmclear(vmcs_region).map_err(|e| alloc::format!("vmclear: {}", e.describe()))?;
             vmptrld(vmcs_region).map_err(|e| alloc::format!("vmptrld: {}", e.describe()))?;
         }
@@ -336,45 +395,7 @@ impl VmxVcpu {
         w(CR4_GUEST_HOST_MASK, CR4_VMXE)?;
         w(CR4_READ_SHADOW, 0)?;
 
-        // Host state: this kernel, now. CR4.OSXSAVE lets the exit
-        // handler run XSETBV for the guest.
-        if cpu::cpuid(1, 0).ecx & (1 << 26) != 0 {
-            // SAFETY: XSAVE is supported; the kernel itself uses no
-            // extended state.
-            unsafe { cpu::write_cr4(cpu::read_cr4() | msr::CR4_OSXSAVE) };
-        }
-        w(HOST_CR0, cpu::read_cr0())?;
-        w(HOST_CR3, host.cr3)?;
-        w(HOST_CR4, cpu::read_cr4())?;
-        w(HOST_CS_SEL, u64::from(gdt::CODE))?;
-        for sel in [
-            HOST_SS_SEL,
-            HOST_DS_SEL,
-            HOST_ES_SEL,
-            HOST_FS_SEL,
-            HOST_GS_SEL,
-        ] {
-            w(sel, u64::from(gdt::DATA))?;
-        }
-        w(HOST_TR_SEL, u64::from(gdt::TSS))?;
-        // SAFETY: architectural MSRs.
-        unsafe {
-            w(HOST_FS_BASE, cpu::rdmsr(IA32_FS_BASE))?;
-            w(HOST_GS_BASE, cpu::rdmsr(IA32_GS_BASE))?;
-            w(HOST_SYSENTER_CS, cpu::rdmsr(IA32_SYSENTER_CS))?;
-            w(HOST_SYSENTER_ESP, cpu::rdmsr(IA32_SYSENTER_ESP))?;
-            w(HOST_SYSENTER_EIP, cpu::rdmsr(IA32_SYSENTER_EIP))?;
-            if vmcs_switch {
-                w(HOST_EFER, cpu::rdmsr(IA32_EFER))?;
-                w(HOST_PAT, cpu::rdmsr(IA32_PAT))?;
-            }
-        }
-        w(HOST_TR_BASE, host.gdt.tss_base)?;
-        w(HOST_GDTR_BASE, host.gdt.gdt_base)?;
-        w(HOST_IDTR_BASE, cpu::sidt().base)?;
-        w(HOST_RIP, entry::exit_handler_address())?;
-
-        // Guest state.
+        // Guest state (the host state is written where it is loaded).
         let s = &start.segments;
         write_segment(
             &s.cs,
@@ -465,6 +486,8 @@ impl VmxVcpu {
                 ..GuestRegs::default()
             },
             memory: *gm,
+            vmcs: vmcs_region,
+            cpu: None,
             launched: false,
             entry_ctls,
             proc_ctls: proc,
@@ -476,11 +499,14 @@ impl VmxVcpu {
             exit_reason: 0,
             exit_qualification: 0,
             exit_instruction_len: 0,
+            vmcs_switch,
             shadow: None,
         };
         if shadow {
             vcpu.enable_shadow(pm, gm, start, !vmcs_switch)?;
         }
+        // SAFETY: the VMCS just built, current on this processor.
+        unsafe { vmclear(vmcs_region) }.map_err(|e| alloc::format!("vmclear: {}", e.describe()))?;
         Ok(vcpu)
     }
 
@@ -608,8 +634,9 @@ impl VmxVcpu {
             self.inject_exception(GP, Some(0))?;
             return Ok(ExitKind::Internal);
         }
-        // SAFETY: host CR4.OSXSAVE was set in `new` (the guest could not
-        // execute XSETBV without XSAVE), and the value passed the checks.
+        // SAFETY: host CR4.OSXSAVE was set by `fpu::enable_host` (the
+        // guest could not execute XSETBV without XSAVE), and the value
+        // passed the checks.
         unsafe { cpu::xsetbv(0, value) };
         self.skip_instruction()?;
         Ok(ExitKind::Internal)
@@ -626,6 +653,24 @@ impl Vcpu for VmxVcpu {
 
     fn regs(&mut self) -> &mut GuestRegs {
         &mut self.regs
+    }
+
+    fn load(&mut self, host: &HostCpu) -> Result<(), String> {
+        // SAFETY: the VMCS was cleared when it left its last processor
+        // (or at the end of `new`); this one is in VMX operation.
+        unsafe { vmptrld(self.vmcs) }.map_err(|e| alloc::format!("vmptrld: {}", e.describe()))?;
+        if self.cpu != Some(host.index) {
+            write_host_state(host, self.vmcs_switch)?;
+            self.cpu = Some(host.index);
+        }
+        self.launched = false;
+        Ok(())
+    }
+
+    fn unload(&mut self) -> Result<(), String> {
+        self.launched = false;
+        // SAFETY: the VMCS is current on this processor (`load`).
+        unsafe { vmclear(self.vmcs) }.map_err(|e| alloc::format!("vmclear: {}", e.describe()))
     }
 
     fn run(&mut self) -> Result<Exit, String> {

@@ -8,9 +8,12 @@
 //! runs in AMD's "paged real mode" (PG without PE, allowed under VMRUN)
 //! on an identity map of its memory.
 //!
-//! The shadow tables use the guest's ASID: a change that invalidates
+//! The shadow tables use the VM's ASID: a change that invalidates
 //! translations flushes them before the next VMRUN, one page with
-//! `invlpga`, everything through the VMCB's TLB control.
+//! `invlpga`, everything through the VMCB's TLB control. Both act on
+//! the processor the VM runs on; one it moves to flushes all of its
+//! entries first ([`SvmVcpu::load`](super::SvmVcpu)), so none it left
+//! behind on another processor can come back.
 
 use alloc::string::String;
 
@@ -28,7 +31,6 @@ use crate::vm::{ExitKind, GuestMemory, Vcpu};
 // Control area.
 const INTERCEPT_CR: u64 = 0x000;
 const INTERCEPT_EXCEPTIONS: u64 = 0x008;
-const TLB_CONTROL: u64 = 0x05c;
 // State-save area.
 const CR2: u64 = 0x640;
 
@@ -37,12 +39,6 @@ const CR_READS: u32 = 1 | (1 << 3) | (1 << 4);
 const CR_INTERCEPTS: u32 = CR_READS | (CR_READS << 16);
 const INTERCEPT_INVLPG: u32 = 1 << 25;
 const INTERCEPT_TASK_SWITCH: u32 = 1 << 29;
-
-const TLB_FLUSH_ALL: u8 = 1;
-/// This ASID's entries only (needs the FlushByAsid feature).
-const TLB_FLUSH_GUEST: u8 = 3;
-/// CPUID 8000_000A EDX: FlushByAsid.
-const FLUSH_BY_ASID: u32 = 1 << 6;
 
 const EXIT_CR0_READ: u64 = 0x00;
 const EXIT_CR3_READ: u64 = 0x03;
@@ -78,14 +74,12 @@ pub fn intercepted(code: u64) -> bool {
 /// A virtual CPU's shadow paging state.
 pub struct SvmShadow {
     mmu: Mmu,
-    flush_by_asid: bool,
 }
 
 impl SvmShadow {
     pub fn new(pm: &mut PhysMemory, memory: &GuestMemory, cr0: u64) -> Result<Self, String> {
         Ok(SvmShadow {
             mmu: Mmu::new(pm, memory, cr0)?,
-            flush_by_asid: crate::cpu::cpuid(0x8000_000a, 0).edx & FLUSH_BY_ASID != 0,
         })
     }
 
@@ -158,13 +152,12 @@ impl SvmVcpu {
                 // SAFETY: invlpga only drops TLB entries, of the guest's
                 // ASID.
                 unsafe {
-                    core::arch::asm!("invlpga rax, ecx", in("rax") va, in("ecx") super::ASID,
+                    core::arch::asm!("invlpga rax, ecx", in("rax") va, in("ecx") self.asid,
                         options(nostack))
                 };
                 0
             }
-            Flush::All if s.flush_by_asid => TLB_FLUSH_GUEST,
-            Flush::All => TLB_FLUSH_ALL,
+            Flush::All => self.flush,
         };
         // SAFETY: the VMCB is ours and TLB_CONTROL a byte field.
         unsafe { write::<u8>(self.vmcb, TLB_CONTROL, control) };

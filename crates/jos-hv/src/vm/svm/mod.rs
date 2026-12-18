@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: BSD-3-Clause
-//! AMD-V: SVM enabled in EFER, a host save area, one VMCB, nested page
-//! tables over the guest's memory in 2 MiB pages, and the guest started
-//! in whatever state [`StartState`] says (SVM has always run real-mode
-//! guests natively).
+//! AMD-V: SVM enabled in EFER, a host save area per processor, a VMCB
+//! per virtual CPU, nested page tables over the guest's memory in 2 MiB
+//! pages, and the guest started in whatever state [`StartState`] says
+//! (SVM has always run real-mode guests natively).
+//!
+//! Each VM has an ASID of its own while there are enough, so switching
+//! VMs keeps their TLB entries apart without flushing; a VM's entries
+//! are flushed when it moves to another processor (whose TLB may hold
+//! stale ones of its) or when VMs share an ASID.
 //!
 //! Interrupts reach the guest through EVENTINJ. When the guest cannot
 //! take one yet, a virtual interrupt request (V_IRQ) with its intercept
@@ -33,6 +38,7 @@ use self::shadow::SvmShadow;
 use self::vmcb::*;
 use crate::cpu;
 use crate::mem::PhysMemory;
+use crate::vm::host::HostCpu;
 use crate::vm::{self, Exit, ExitKind, GuestMemory, GuestRegs, Leaf, MsrAccess, Vcpu};
 
 /// RFLAGS.IF.
@@ -45,8 +51,6 @@ const NPF_IN_WALK: u64 = 1 << 33;
 /// default size.
 const ATTRIB_L: u16 = 1 << 9;
 const ATTRIB_DB: u16 = 1 << 10;
-/// The guest's address-space ID.
-const ASID: u32 = 1;
 
 /// CPUID 8000_000A EDX: nested paging.
 fn has_npt() -> bool {
@@ -86,10 +90,43 @@ pub fn probe() -> Result<Vec<String>, String> {
     )])
 }
 
+/// Turn SVM on on this processor: EFER.SVME, the host save area, and
+/// the host's VMLOAD state saved for after every run.
+pub fn enable(host: &HostCpu) {
+    // SAFETY: probe() passed, so the MSRs exist; both pages are this
+    // processor's own.
+    unsafe {
+        cpu::wrmsr(MSR_EFER, cpu::rdmsr(MSR_EFER) | EFER_SVME);
+        cpu::wrmsr(MSR_VM_HSAVE_PA, host.area);
+        core::arch::asm!("vmsave rax", in("rax") host.save, options(nostack));
+    }
+}
+
+/// The ASID of VM number `vm`, and whether it shares it with other VMs
+/// (when the processor has too few, every VM uses 1).
+pub fn asid(vm: usize) -> (u32, bool) {
+    let count = cpu::cpuid(0x8000_000a, 0).ebx;
+    match u32::try_from(vm).ok().and_then(|v| v.checked_add(1)) {
+        Some(asid) if asid < count => (asid, false),
+        _ => (1, true),
+    }
+}
+
 pub struct SvmVcpu {
     regs: GuestRegs,
     vmcb: u64,
+    /// The host state of the processor it is loaded on.
     host_vmcb: u64,
+    /// The processor it last ran on.
+    cpu: Option<usize>,
+    /// Its address-space ID (see [`asid`]).
+    asid: u32,
+    asid_shared: bool,
+    /// TLB_CONTROL for a flush of its entries.
+    flush: u8,
+    /// Loaded on another processor than last time (or sharing its
+    /// ASID): flush its entries before the next run.
+    moved: bool,
     has_nrip: bool,
     exit_code: u64,
     exit_info1: u64,
@@ -108,11 +145,14 @@ unsafe fn write_segment(vmcb: u64, at: u64, seg: &Segment) {
 }
 
 impl SvmVcpu {
-    /// Enable SVM, build the nested page tables and the VMCB, with the
-    /// guest in `start`.
-    pub fn new(pm: &mut PhysMemory, gm: &GuestMemory, start: &StartState) -> Result<Self, String> {
-        let hsave = pm.alloc_page()?;
-        let host_vmcb = pm.alloc_page()?;
+    /// Build the nested page tables and the VMCB, with the guest in
+    /// `start` and the ASID [`asid`] gave.
+    pub fn new(
+        pm: &mut PhysMemory,
+        gm: &GuestMemory,
+        start: &StartState,
+        (asid, asid_shared): (u32, bool),
+    ) -> Result<Self, String> {
         let vmcb = pm.alloc_page()?;
         // I/O permission map: 64 Ki ports = 8 KiB of bits, plus a page the
         // CPU may read past the end. MSR permission map: 8 KiB.
@@ -125,15 +165,6 @@ impl SvmVcpu {
                 vm::clear_bit(msrpm, byte, bit);
                 vm::clear_bit(msrpm, byte, bit + 1);
             }
-        }
-
-        // SAFETY: probe() passed, so the MSRs exist; hsave is ours.
-        unsafe {
-            cpu::wrmsr(MSR_EFER, cpu::rdmsr(MSR_EFER) | EFER_SVME);
-            cpu::wrmsr(MSR_VM_HSAVE_PA, hsave);
-            // The host's FS/GS/TR/LDTR and syscall MSRs, restored after
-            // every run.
-            core::arch::asm!("vmsave rax", in("rax") host_vmcb, options(nostack));
         }
 
         let shadow = if vm::shadow::wanted(has_npt()) {
@@ -151,7 +182,13 @@ impl SvmVcpu {
                 Leaf::Huge(layout::npt_leaf_2m),
             )?,
         };
-        let has_nrip = cpu::cpuid(0x8000_000a, 0).edx & (1 << 3) != 0;
+        let features = cpu::cpuid(0x8000_000a, 0).edx;
+        let has_nrip = features & (1 << 3) != 0;
+        let flush = if features & (1 << 6) != 0 {
+            TLB_FLUSH_ASID
+        } else {
+            TLB_FLUSH_ALL
+        };
 
         // SAFETY: `vmcb` is a zeroed page of ours; every offset is a
         // documented field.
@@ -183,7 +220,7 @@ impl SvmVcpu {
             );
             write::<u64>(vmcb, IOPM_BASE_PA, iopm);
             write::<u64>(vmcb, MSRPM_BASE_PA, msrpm);
-            write::<u32>(vmcb, GUEST_ASID, ASID);
+            write::<u32>(vmcb, GUEST_ASID, asid);
             write::<u64>(vmcb, NP_ENABLE, u64::from(shadow.is_none()));
             write::<u64>(vmcb, N_CR3, npt_pml4);
             write::<u64>(vmcb, V_INTR, V_INTR_MASKING);
@@ -224,7 +261,12 @@ impl SvmVcpu {
                 ..GuestRegs::default()
             },
             vmcb,
-            host_vmcb,
+            host_vmcb: 0,
+            cpu: None,
+            asid,
+            asid_shared,
+            flush,
+            moved: false,
             has_nrip,
             exit_code: 0,
             exit_info1: 0,
@@ -260,13 +302,32 @@ impl Vcpu for SvmVcpu {
         &mut self.regs
     }
 
+    fn load(&mut self, host: &HostCpu) -> Result<(), String> {
+        self.host_vmcb = host.save;
+        self.moved |= self.asid_shared || self.cpu != Some(host.index);
+        self.cpu = Some(host.index);
+        Ok(())
+    }
+
+    fn unload(&mut self) -> Result<(), String> {
+        // The VMCB holds everything; any processor can run it next.
+        Ok(())
+    }
+
     fn run(&mut self) -> Result<Exit, String> {
         self.flush_shadow_tlb();
-        // SAFETY: the VMCB built in `new`, with the host state saved there.
+        // SAFETY: the VMCB built in `new`, loaded on this processor (so
+        // `host_vmcb` is its host state).
         unsafe {
+            if core::mem::take(&mut self.moved) {
+                // Whatever the shadow tables asked for, all of the VM's
+                // entries go: this processor may hold stale ones.
+                write::<u8>(self.vmcb, TLB_CONTROL, self.flush);
+            }
             write::<u64>(self.vmcb, RAX, self.regs.rax);
             entry::run(self.vmcb, &mut self.regs, self.host_vmcb);
             self.regs.rax = read::<u64>(self.vmcb, RAX);
+            write::<u8>(self.vmcb, TLB_CONTROL, 0);
         }
         let code = self.field(EXITCODE);
         self.exit_code = code;

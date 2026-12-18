@@ -5,7 +5,8 @@
 //! memory and the processors from the firmware, turns on the
 //! virtualisation extensions (Intel VT-x or AMD-V, with EPT or nested
 //! paging where the CPU has them, shadow page tables where not), and
-//! runs one VM per processor from the reset state,
+//! runs VMs from the reset state on every processor (one per processor,
+//! or as many as `\EFI\JUANITOS\VMS` says, scheduled preemptively),
 //! servicing their exits itself. It is the seed of a type-1 hypervisor
 //! in Rust that will one day run FreeBSD and the qubes the way bhyve
 //! does today.
@@ -34,14 +35,15 @@
 //! 1. heap, serial port, frame buffer (via the firmware, while it lasts);
 //! 2. the CPU is identified and the extensions probed, so a machine
 //!    that cannot run guests says so before anything irreversible;
-//! 3. the guest is read from the boot volume, the TSC is measured
-//!    against the firmware's stall, the date read from its clock, the
-//!    processors listed from its ACPI tables and a start-up page taken;
+//! 3. the guest and the VM configuration are read from the boot
+//!    volume, the TSC is measured against the firmware's stall, the
+//!    date read from its clock, the processors listed from its ACPI
+//!    tables and a start-up page taken;
 //! 4. boot services end; from here the firmware is gone;
 //! 5. interrupts off and masked, our GDT/TSS, IDT, timer, page tables;
-//! 6. a VM per processor is loaded, the other processors are woken into
-//!    theirs, the boot processor runs the first; console lines are
-//!    relayed as they come;
+//! 6. the VMs are loaded, the other processors are woken, and every
+//!    processor runs the VMs its run queue holds ([`vms`]); console
+//!    lines are relayed as they come;
 //! 7. the summary, then a reset (QEMU is asked to exit instead).
 
 #![no_std]
@@ -464,6 +466,7 @@ fn run() -> bool {
     if let Some(image) = disk {
         println!("Disk: {} KiB image for the VMs", image.len() >> 10);
     }
+    let config = vms::read_config();
     let tsc_hz = measure_tsc();
     let now = firmware_time();
     println!(
@@ -521,7 +524,8 @@ fn run() -> bool {
         top >> 30
     );
 
-    // 6. The VMs: one per processor, as far as memory goes.
+    // 6. The VMs: one per processor unless the configuration says how
+    // many, as far as memory goes.
     let bsp = arch::pic::apic_id();
     let (others, trampoline) = match processors {
         Ok((ids, trampoline)) => {
@@ -541,8 +545,9 @@ fn run() -> bool {
         }
     };
     let mut jobs: Vec<Job> = Vec::new();
-    let hub = (linux && !others.is_empty()).then(|| devices::Hub::new(others.len() + 1));
-    for i in 0..=others.len() {
+    let count = config.vms.unwrap_or(1 + others.len());
+    let hub = (linux && count > 1).then(|| devices::Hub::new(count));
+    for i in 0..count {
         let frames = match pm.carve(vms::VM_FRAMES) {
             Ok(frames) => frames,
             Err(e) => {
@@ -609,28 +614,7 @@ fn run() -> bool {
             job.memory.host_base
         );
     }
-    let mut jobs = jobs.into_iter();
-    let Some(first) = jobs.next() else {
-        return false;
-    };
-    let mut aps = Vec::new();
-    if let Some(trampoline) = &trampoline {
-        for (id, job) in others.iter().zip(jobs) {
-            let label = job.label.clone();
-            match vms::start(trampoline, *id, job, tsc_hz) {
-                Ok(ap) => aps.push(ap),
-                Err(e) => {
-                    // The start-up page may still be in use: no more.
-                    println!("{label}: processor {id} did not start: {e}");
-                    break;
-                }
-            }
-        }
-    }
-    let mut reports = alloc::vec![vms::run(first, gdt)];
-    for ap in &aps {
-        reports.push(ap.wait());
-    }
+    let reports = vms::run_all(jobs, &config, gdt, &mut pm, trampoline.as_ref(), &others);
 
     // 7. The summary.
     println!();
@@ -660,20 +644,23 @@ fn summarize(report: &Report, tsc_hz: u64, detail: bool) -> bool {
         stats,
         cpu,
         cycles,
+        sched,
     } = report;
     let exits = stats.total();
     let ok = match outcome {
         Outcome::Halted => {
             println!(
-                "{label}: halted after {exits} exits ({} ms).",
-                cycles * 1000 / tsc_hz.max(1)
+                "{label}: halted after {exits} exits ({} ms; {}).",
+                cycles * 1000 / tsc_hz.max(1),
+                sched.summary(tsc_hz)
             );
             true
         }
         Outcome::PoweredOff => {
             println!(
-                "{label}: powered off after {exits} exits ({} ms).",
-                cycles * 1000 / tsc_hz.max(1)
+                "{label}: powered off after {exits} exits ({} ms; {}).",
+                cycles * 1000 / tsc_hz.max(1),
+                sched.summary(tsc_hz)
             );
             true
         }
