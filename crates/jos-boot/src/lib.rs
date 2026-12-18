@@ -51,6 +51,9 @@ use uguid::{guid, Guid};
 /// `juanitos_core::dom0::ESP_LOADER`).
 pub const LOADER_PATH: &str = "\\EFI\\FREEBSD\\LOADER.EFI";
 
+/// Where the release puts the `jos-hv` hypervisor kernel.
+pub const HYPERVISOR_PATH: &str = "\\EFI\\JUANITOS\\JOS-HV.EFI";
+
 /// How long the card is shown before the default entry boots.
 pub const COUNTDOWN_MS: u64 = 3000;
 
@@ -74,8 +77,21 @@ pub const VERBOSE_ENTRY: usize = 1;
 pub enum Action {
     /// Chain-load `loader.efi` with the entry's arguments.
     Chain,
+    /// Chain-load the `jos-hv` hypervisor kernel, which takes the machine.
+    Hypervisor,
     /// Cold reset.
     Reboot,
+}
+
+impl Action {
+    /// The image an entry with this action chain-loads.
+    pub fn image_path(self) -> Option<&'static str> {
+        match self {
+            Action::Chain => Some(LOADER_PATH),
+            Action::Hypervisor => Some(HYPERVISOR_PATH),
+            Action::Reboot => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,7 +101,7 @@ pub struct Entry {
     pub action: Action,
 }
 
-pub const ENTRIES: [Entry; 5] = [
+pub const ENTRIES: [Entry; 6] = [
     Entry {
         title: "Boot JuanitOS",
         args: "-m autoboot_delay=-1 beastie_disable=YES",
@@ -105,6 +121,11 @@ pub const ENTRIES: [Entry; 5] = [
         title: "FreeBSD loader menu",
         args: "",
         action: Action::Chain,
+    },
+    Entry {
+        title: "Hypervisor kernel (preview)",
+        args: "",
+        action: Action::Hypervisor,
     },
     Entry {
         title: "Reboot",
@@ -378,11 +399,24 @@ mod tests {
             assert!(!e.args.contains("-m"), "{}", e.title);
         }
         assert_eq!(ENTRIES[3].args, "");
-        assert_eq!(ENTRIES[4].action, Action::Reboot);
+        assert_eq!(ENTRIES[4].action, Action::Hypervisor);
+        assert_eq!(ENTRIES[5].action, Action::Reboot);
         // Everything that boots directly skips the countdown and the menu.
         for e in ENTRIES.iter().take(3) {
             assert!(e.args.contains("autoboot_delay=-1"), "{}", e.title);
             assert!(e.args.contains("beastie_disable=YES"), "{}", e.title);
+        }
+    }
+
+    #[test]
+    fn entries_chain_load_their_image() {
+        assert_eq!(Action::Chain.image_path(), Some(LOADER_PATH));
+        assert_eq!(Action::Hypervisor.image_path(), Some(HYPERVISOR_PATH));
+        assert_eq!(Action::Reboot.image_path(), None);
+        // FAT paths: absolute, backslashes, upper case like the release.
+        for p in [LOADER_PATH, HYPERVISOR_PATH] {
+            assert!(p.starts_with('\\') && !p.contains('/'), "{p}");
+            assert_eq!(p, p.to_uppercase());
         }
     }
 
@@ -465,7 +499,7 @@ mod tests {
         let p = countdown_scene(true);
         assert_eq!(p.status.as_deref(), Some(PENDING_NOTE));
         assert!(p.is_lit(Stage::Boot) && !p.is_lit(Stage::Kernel));
-        assert!(COUNTDOWN_MS >= 3000);
+        const { assert!(COUNTDOWN_MS >= 3000) };
         let m = MenuState::new().scene();
         let menu = m.menu.unwrap();
         assert_eq!(menu.items.len(), ENTRIES.len());

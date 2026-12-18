@@ -27,7 +27,8 @@ use core::time::Duration;
 use jos_boot::{
     console_mode_for, countdown_scene, default_entry, load_options, marks_pending,
     on_countdown_key, Action, ConsoleMode, Countdown, Key, MenuOutcome, MenuState, COUNTDOWN_MS,
-    DEFAULT_ENTRY, ENTRIES, HEADLESS_ARGS, LOADER_PATH, PENDING_NAME, PENDING_VENDOR,
+    DEFAULT_ENTRY, ENTRIES, HEADLESS_ARGS, HYPERVISOR_PATH, LOADER_PATH, PENDING_NAME,
+    PENDING_VENDOR,
 };
 use jos_gfx::scene::{card_origin, Scene, CARD_HEIGHT, CARD_WIDTH};
 use jos_gfx::Image;
@@ -132,7 +133,7 @@ fn run() -> Result<(), String> {
         uefi::system::with_stdout(|out| {
             let _ = writeln!(out, "jos-boot: no graphics output, booting {LOADER_PATH}");
         });
-        return chain_load(HEADLESS_ARGS);
+        return chain_load(LOADER_PATH, HEADLESS_ARGS);
     }
     let pending = boot_pending();
     let choice = {
@@ -153,8 +154,10 @@ fn run() -> Result<(), String> {
         Action::Reboot => runtime::reset(ResetType::COLD, Status::SUCCESS, None),
         Action::Chain => {
             set_console_mode(console_mode_for(entry.args));
-            chain_load(entry.args)
+            chain_load(LOADER_PATH, entry.args)
         }
+        // The hypervisor draws on the frame buffer itself.
+        Action::Hypervisor => chain_load(HYPERVISOR_PATH, entry.args),
     }
 }
 
@@ -233,8 +236,9 @@ fn read_key() -> Option<Key> {
     })
 }
 
-/// Chain-load `loader.efi` from the partition this image was loaded from.
-fn chain_load(args: &str) -> Result<(), String> {
+/// Chain-load the image at `path` (`loader.efi` or the hypervisor) from
+/// the partition this image was loaded from.
+fn chain_load(path: &str, args: &str) -> Result<(), String> {
     let this = boot::image_handle();
     let device = {
         let image = boot::open_protocol_exclusive::<LoadedImage>(this)
@@ -244,7 +248,7 @@ fn chain_load(args: &str) -> Result<(), String> {
             .ok_or_else(|| String::from("this image has no device handle"))?
     };
 
-    // Full device path = our partition's path + \EFI\FREEBSD\LOADER.EFI.
+    // Full device path = our partition's path + the image's path.
     // The firmware resolves the device handle from it, so the loader sees
     // a normal "booted from this ESP" situation and finds its root.
     let mut path_buf = Vec::new();
@@ -257,8 +261,7 @@ fn chain_load(args: &str) -> Result<(), String> {
                 .push(&node)
                 .map_err(|e| alloc::format!("device path: {e:?}"))?;
         }
-        let file = CString16::try_from(LOADER_PATH)
-            .map_err(|_| String::from("loader path is not UCS-2"))?;
+        let file = CString16::try_from(path).map_err(|_| alloc::format!("{path} is not UCS-2"))?;
         builder = builder
             .push(&media::FilePath { path_name: &file })
             .map_err(|e| alloc::format!("device path: {e:?}"))?;
@@ -275,7 +278,7 @@ fn chain_load(args: &str) -> Result<(), String> {
             boot_policy: BootPolicy::ExactMatch,
         },
     )
-    .map_err(|e| alloc::format!("loading {LOADER_PATH}: {e:?}"))?;
+    .map_err(|e| alloc::format!("loading {path}: {e:?}"))?;
 
     // LoadOptions must stay valid while the child runs.
     let options = load_options(args);
@@ -289,9 +292,9 @@ fn chain_load(args: &str) -> Result<(), String> {
         unsafe { child_image.set_load_options(options.as_ptr().cast(), size) };
     }
 
-    boot::start_image(child).map_err(|e| alloc::format!("{LOADER_PATH} returned: {e:?}"))?;
+    boot::start_image(child).map_err(|e| alloc::format!("{path} returned: {e:?}"))?;
     drop(options);
-    Err(String::from("loader.efi exited without booting a kernel"))
+    Err(alloc::format!("{path} exited without booting a kernel"))
 }
 
 /// Show an error: on the graphics screen (what the user sees) and on the
