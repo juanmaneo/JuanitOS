@@ -10,9 +10,11 @@ a guest or the firmware controls:
 | `walk`    | guest page walk and virtual reads over fuzzed guest RAM    |
 | `acpi`    | RSDP / RSDT / XSDT / MADT discovery over fuzzed memory     |
 | `linux`   | bzImage header parsing and the boot plan                   |
-| `devices` | port and MMIO accesses plus time on the emulated platform  |
+| `devices` | port and MMIO accesses plus time on the emulated platform, |
+|           | and its virtio devices' queues over fuzzed guest RAM       |
 | `memmap`  | the frame map and allocator from a UEFI memory map         |
 | `cpu`     | CPUID, MSRs and their intercept bitmaps, CR0/EFER/PAT/XCR0 |
+| `switch`  | the Ethernet switch between the VMs' network cards         |
 
 Each target checks invariants as well as "no panic" (instruction
 lengths, addresses inside guest memory, no duplicate processors, ...).

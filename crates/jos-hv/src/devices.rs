@@ -156,7 +156,7 @@ pub fn for_vm(
         // SAFETY: the frames were just taken for this VM's overlay, are
         // identity-mapped and never handed out again.
         let arena = unsafe { core::slice::from_raw_parts_mut(at as *mut u8, len) };
-        devices.add(Box::new(Blk::new(CowDisk::new(image, arena))))?;
+        devices.add(Box::new(Blk::new(CowDisk::new(image, Box::new(arena)))))?;
     }
     devices.add(Box::new(Console::new()))?;
     if let Some(hub) = hub {

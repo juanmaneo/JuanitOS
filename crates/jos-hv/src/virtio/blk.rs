@@ -172,6 +172,7 @@ impl Device for Blk {
 mod tests {
     use super::*;
     use crate::virtio::testing::{Driver, Ram};
+    use alloc::boxed::Box;
     use alloc::vec::Vec;
 
     /// A 16-sector disk whose sector `n` is full of byte `n`, with room
@@ -180,7 +181,7 @@ mod tests {
         let image: Vec<u8> = (0..16u8).flat_map(|n| [n; 512]).collect();
         Blk::new(CowDisk::new(
             image.leak(),
-            alloc::vec![0; chunks * 4096].leak(),
+            Box::new(alloc::vec![0u8; chunks * 4096]),
         ))
     }
 

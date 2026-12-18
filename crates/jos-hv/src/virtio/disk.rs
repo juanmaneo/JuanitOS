@@ -5,15 +5,22 @@
 //! template's root). Writes last as long as the VM: nothing goes back
 //! to the image, which the hypervisor has no storage driver to save.
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use core::fmt;
 
 /// Bytes copied on a first write.
 pub const CHUNK: u64 = 4096;
 
+/// Where a VM's copies go: frames of the hypervisor's own
+/// (`&'static mut [u8]`), or a vector.
+pub trait Arena: AsRef<[u8]> + AsMut<[u8]> + Send {}
+
+impl<T: AsRef<[u8]> + AsMut<[u8]> + Send> Arena for T {}
+
 pub struct CowDisk {
     base: &'static [u8],
-    arena: &'static mut [u8],
+    arena: Box<dyn Arena>,
     /// Chunk number on the disk to the index of its copy in the arena.
     copies: BTreeMap<u64, u64>,
 }
@@ -22,7 +29,7 @@ impl fmt::Debug for CowDisk {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CowDisk")
             .field("bytes", &self.base.len())
-            .field("arena", &self.arena.len())
+            .field("arena", &(*self.arena).as_ref().len())
             .field("copies", &self.copies.len())
             .finish()
     }
@@ -43,7 +50,7 @@ fn range(from: u64, to: u64) -> core::ops::Range<usize> {
 impl CowDisk {
     /// The image `base`, with room for `arena.len() / CHUNK` chunks of
     /// writes.
-    pub fn new(base: &'static [u8], arena: &'static mut [u8]) -> Self {
+    pub fn new(base: &'static [u8], arena: Box<dyn Arena>) -> Self {
         CowDisk {
             base,
             arena,
@@ -64,8 +71,8 @@ impl CowDisk {
     pub fn chunk(&self, offset: u64) -> &[u8] {
         let (n, start, end) = locate(offset, self.len());
         let bytes = match self.copies.get(&n) {
-            Some(&i) => self
-                .arena
+            Some(&i) => (*self.arena)
+                .as_ref()
                 .get(range(i * CHUNK + offset - start, i * CHUNK + end - start)),
             None => self.base.get(range(offset, end)),
         };
@@ -83,8 +90,8 @@ impl CowDisk {
             Some(&i) => i,
             None => {
                 let i = self.copies.len() as u64;
-                let copy = self
-                    .arena
+                let copy = (*self.arena)
+                    .as_mut()
                     .get_mut(range(i * CHUNK, i * CHUNK + end - start));
                 match (copy, self.base.get(range(start, end))) {
                     (Some(copy), Some(original)) => copy.copy_from_slice(original),
@@ -94,7 +101,8 @@ impl CowDisk {
                 i
             }
         };
-        self.arena
+        (*self.arena)
+            .as_mut()
             .get_mut(range(i * CHUNK + offset - start, i * CHUNK + end - start))
     }
 }
@@ -108,13 +116,17 @@ mod tests {
         v.leak()
     }
 
+    fn arena(bytes: usize) -> Box<dyn Arena> {
+        Box::new(alloc::vec![0u8; bytes])
+    }
+
     #[test]
     fn copy_on_write() {
         // Two and a half chunks of a pattern; room for two copies.
         let image: Vec<u8> = (0..10240u32).map(|i| (i % 251) as u8).collect();
         let base: &'static [u8] = leak(image.clone());
-        let mut a = CowDisk::new(base, leak(alloc::vec![0; 8192]));
-        let mut b = CowDisk::new(base, leak(alloc::vec![0; 8192]));
+        let mut a = CowDisk::new(base, arena(8192));
+        let mut b = CowDisk::new(base, arena(8192));
         assert_eq!(a.len(), 10240);
         assert!(!a.is_empty());
         assert_eq!(a.chunk(100), &image[100..4096]);
@@ -142,7 +154,8 @@ mod tests {
         b.chunk_mut(0).unwrap()[0] = 1;
         assert_eq!(b.chunk(0)[0], 1);
         assert!(alloc::format!("{a:?}").contains("copies: 2"));
-        let empty = CowDisk::new(&[], leak(Vec::new()));
+        // The hypervisor's arenas are frames of its own.
+        let empty = CowDisk::new(&[], Box::new(leak(Vec::new())));
         assert!(empty.is_empty());
     }
 }

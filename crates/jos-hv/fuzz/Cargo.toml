@@ -86,3 +86,10 @@ path = "fuzz_targets/cpu.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "switch"
+path = "fuzz_targets/switch.rs"
+test = false
+doc = false
+bench = false
