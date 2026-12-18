@@ -291,10 +291,17 @@ hv-linux|hv-linux-shot|hv-linux-smp)
 	mkdir -p "$root/dev"
 	musl-gcc -static -Os -s -o "$root/init" "$here/tools/hv-linux/init.c"
 	(cd "$root" && find . | cpio -o -H newc -R 0:0 --quiet | gzip -9) > "$out/INITRD"
+	# The kernel's informational messages show which timers and
+	# interrupt controllers it found (one VM's: four would crowd the
+	# serial line).
+	verbose=loglevel=7
+	[ "$mode" != hv-linux-smp ] || verbose=
+	echo "$verbose" > "$out/CMDLINE"
 	fat_image "$out/hv-linux.img" 64 \
 		"$uefi/jos-hv.efi=EFI/BOOT/BOOTX64.EFI" \
 		"$kernel=EFI/JUANITOS/GUEST/VMLINUZ" \
-		"$out/INITRD=EFI/JUANITOS/GUEST/INITRD"
+		"$out/INITRD=EFI/JUANITOS/GUEST/INITRD" \
+		"$out/CMDLINE=EFI/JUANITOS/GUEST/CMDLINE"
 	echo "$mode: $kernel"
 	if [ "$mode" = hv-linux-shot ]; then
 		RUN_MEM=${RUN_MEM:-1024} run hv-linux-shot 60 -drive format=raw,file="$out/hv-linux.img"
@@ -306,6 +313,8 @@ hv-linux|hv-linux-shot|hv-linux-smp)
 		[ "$qemu_status" -eq 33 ] || { echo "hv-linux-smp: kernel reported failure (qemu exit $qemu_status)"; exit 1; }
 		[ "$(grep -c '^vm[0-3]> Hello from Linux userspace on JuanitOS hv' "$log")" -eq 4 ] || \
 			{ echo "hv-linux-smp: not every Linux VM reached userspace"; exit 1; }
+		[ "$(grep -c '^vm[0-3]> LOC: *[1-9][0-9]* *Local timer' "$log")" -eq 4 ] || \
+			{ echo "hv-linux-smp: not every Linux VM ran on its local APIC timer"; exit 1; }
 		echo "hv-linux-smp: four Linux VMs on four CPUs booted to userspace and halted"
 		exit 0
 	fi
@@ -314,7 +323,13 @@ hv-linux|hv-linux-shot|hv-linux-smp)
 	[ "$qemu_status" -eq 33 ] || { echo "hv-linux: kernel reported failure (qemu exit $qemu_status)"; exit 1; }
 	grep -q 'guest> Hello from Linux userspace on JuanitOS hv' "$log" || \
 		{ echo "hv-linux: Linux did not reach userspace"; exit 1; }
-	echo "hv-linux: Linux booted to userspace and halted" ;;
+	# It found the APICs and the PM timer in the ACPI tables, and used them.
+	for found in 'ACPI: RSDP 0x00000000000F0000' 'IOAPIC\[0\]: apic_id 0' \
+		'TSC deadline timer available' 'ACPI: Using IOAPIC for interrupt routing' \
+		'clocksource: acpi_pm' 'IO-APIC *4-edge *ttyS0' 'LOC: *[1-9][0-9]* *Local timer'; do
+		grep -q "guest> .*$found" "$log" || { echo "hv-linux: no '$found' in the kernel log"; exit 1; }
+	done
+	echo "hv-linux: Linux booted to userspace on its APICs and halted" ;;
 *)
 	sed -n 2,27p "$0"; exit 2 ;;
 esac
