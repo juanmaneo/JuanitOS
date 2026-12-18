@@ -721,10 +721,8 @@ fn set_accessed_dirty(mem: &mut dyn GuestRam, walk: &Walk, write: bool) {
             bits |= D as u8;
         }
         if bits != 0 {
-            let mut b = [0u8];
-            if mem.read(e.gpa, &mut b) {
-                mem.write(e.gpa, &[b[0] | bits]);
-            }
+            // The walk just read the entry: its low byte is `e.value`'s.
+            mem.write(e.gpa, &[e.value as u8 | bits]);
         }
     }
 }
@@ -816,11 +814,11 @@ mod tests {
             s.pae_pd(va)
         };
         let pde = t.read(pd, index(va, 21));
-        present(pde)?;
+        let pt = present(pde)?;
         if pde & PS != 0 {
             return Some((pde, true));
         }
-        let pte = t.read(present(pde)?, index(va, 12));
+        let pte = t.read(pt, index(va, 12));
         present(pte).map(|_| (pte, false))
     }
 
@@ -1327,6 +1325,18 @@ mod tests {
         assert_eq!(s.stats().exhausted, 1);
         assert!(leaf(&s, &t, 0x0).is_none());
         assert!(leaf(&s, &t, 0x80_0000_0000).is_some());
+        // A new page directory (PDPT 1), then a new page table (PD 1),
+        // each with the pool full.
+        ram.put64(0x2000 + 8, 0x3000 | 7);
+        ram.put64(0x3000 + 8, 0x4000 | 7);
+        for (n, va) in [(2, 0x80_4000_0000), (3, 0x80_4020_0000)] {
+            assert_eq!(
+                s.page_fault(&mut t, &mut ram, va, R, false),
+                Fault::Fixed(Flush::All)
+            );
+            assert_eq!(s.stats().exhausted, n);
+            assert!(leaf(&s, &t, va).is_some());
+        }
         // With room for the roots only, nothing fits at all.
         let mut t = Pool::new(6);
         let mut s = shadow(&mut t, LONG);

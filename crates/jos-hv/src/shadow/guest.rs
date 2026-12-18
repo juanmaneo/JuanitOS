@@ -109,8 +109,15 @@ impl Builder {
         }
     }
 
-    /// Read the entry at `gpa` (4 or 8 bytes wide) and add it to the path.
-    fn read(&mut self, mem: &dyn GuestPhys, gpa: u64, wide: bool) -> Result<u64, Miss> {
+    /// Read the entry at `gpa` (4 or 8 bytes wide) and add it to the path
+    /// (`has_accessed`: whether it has an accessed bit).
+    fn read(
+        &mut self,
+        mem: &dyn GuestPhys,
+        gpa: u64,
+        wide: bool,
+        has_accessed: bool,
+    ) -> Result<u64, Miss> {
         let value = if wide {
             let mut b = [0u8; 8];
             mem.read(gpa, &mut b).then(|| u64::from_le_bytes(b))
@@ -127,7 +134,7 @@ impl Builder {
             *slot = Some(Entry {
                 gpa,
                 value,
-                has_accessed: true,
+                has_accessed,
             });
             self.count += 1;
         }
@@ -163,7 +170,7 @@ pub fn walk(mem: &dyn GuestPhys, paging: &Paging, linear: u64) -> Result<Walk, M
         let mut table = paging.cr3 & ADDR_MASK;
         for level in (0..4u32).rev() {
             let shift = 12 + 9 * level;
-            let e = b.read(mem, table + 8 * ((linear >> shift) & 511), true)?;
+            let e = b.read(mem, table + 8 * ((linear >> shift) & 511), true, true)?;
             b.rights(e, nx);
             if level == 0 {
                 return Ok(b.done(e & ADDR_MASK, Size::K4, e));
@@ -178,20 +185,38 @@ pub fn walk(mem: &dyn GuestPhys, paging: &Paging, linear: u64) -> Result<Walk, M
     let linear = linear & 0xffff_ffff;
     if paging.cr4 & CR4_PAE != 0 {
         let nx = paging.efer & EFER_NXE != 0;
-        let pdpte = b.read(mem, (paging.cr3 & 0xffff_ffe0) + 8 * (linear >> 30), true)?;
-        if let Some(Some(e)) = b.entries.get_mut(0) {
-            e.has_accessed = false;
-        }
-        let pde = b.read(mem, (pdpte & ADDR_MASK) + 8 * ((linear >> 21) & 511), true)?;
+        // PAE's PDPTEs have no accessed bit.
+        let pdpte = b.read(
+            mem,
+            (paging.cr3 & 0xffff_ffe0) + 8 * (linear >> 30),
+            true,
+            false,
+        )?;
+        let pde = b.read(
+            mem,
+            (pdpte & ADDR_MASK) + 8 * ((linear >> 21) & 511),
+            true,
+            true,
+        )?;
         b.rights(pde, nx);
         if pde & LARGE != 0 {
             return Ok(b.done(pde & ADDR_MASK & !0x1f_ffff, Size::M2, pde));
         }
-        let pte = b.read(mem, (pde & ADDR_MASK) + 8 * ((linear >> 12) & 511), true)?;
+        let pte = b.read(
+            mem,
+            (pde & ADDR_MASK) + 8 * ((linear >> 12) & 511),
+            true,
+            true,
+        )?;
         b.rights(pte, nx);
         return Ok(b.done(pte & ADDR_MASK, Size::K4, pte));
     }
-    let pde = b.read(mem, (paging.cr3 & 0xffff_f000) + 4 * (linear >> 22), false)?;
+    let pde = b.read(
+        mem,
+        (paging.cr3 & 0xffff_f000) + 4 * (linear >> 22),
+        false,
+        true,
+    )?;
     b.rights(pde, false);
     if paging.cr4 & CR4_PSE != 0 && pde & LARGE != 0 {
         // PSE-36: bits 20:13 of the entry are physical bits 39:32.
@@ -202,6 +227,7 @@ pub fn walk(mem: &dyn GuestPhys, paging: &Paging, linear: u64) -> Result<Walk, M
         mem,
         (pde & 0xffff_f000) + 4 * ((linear >> 12) & 1023),
         false,
+        true,
     )?;
     b.rights(pte, false);
     Ok(b.done(pte & 0xffff_f000, Size::K4, pte))
@@ -335,6 +361,9 @@ pub(crate) mod tests {
         assert!(w.writable && !w.user && w.nx && !w.dirty);
         let has: Vec<bool> = w.entries().map(|e| e.has_accessed).collect();
         assert_eq!(has, [false, true, true]);
+        // A missing PDE (PDE 3), a missing PTE (PTE 1).
+        assert_eq!(walk(&ram, &PAE, 0xc060_0000), Err(Miss::NotPresent));
+        assert_eq!(walk(&ram, &PAE, 0xc040_1000), Err(Miss::NotPresent));
         ram.put64(0x2000 + 16, 0x0080_0000 | 0xc7);
         let w = walk(&ram, &PAE, 0xc045_0123).unwrap();
         assert_eq!((w.base, w.size), (0x80_0000, Size::M2));
@@ -363,5 +392,16 @@ pub(crate) mod tests {
         let p = Paging { cr4: 0, ..LEGACY };
         assert_eq!(walk(&ram, &p, 0xc000_1234), Err(Miss::NotPresent));
         assert_eq!(Size::M4.bytes(), 4 << 20);
+    }
+
+    #[test]
+    fn a_path_keeps_four_entries() {
+        let mut ram = Ram::new();
+        ram.put64(0, 1);
+        let mut b = Builder::new();
+        for _ in 0..5 {
+            assert_eq!(b.read(&ram, 0, true, true), Ok(1));
+        }
+        assert_eq!(b.count, 4);
     }
 }

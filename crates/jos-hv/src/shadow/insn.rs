@@ -337,6 +337,37 @@ mod tests {
         (i.len, i.op, i.size)
     }
 
+    fn memory_of(op: Op) -> Option<Memory> {
+        match op {
+            Op::Lgdt(m) | Op::Lidt(m) | Op::Invlpg(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn truncated_instructions() {
+        let full: [(&[u8], Mode); 9] = [
+            // lgdt [0x7c40], invlpg [bx + 0x10], invlpg [esp],
+            // invlpg [0x1000 + eax*1] via SIB, invlpg [0x100],
+            // invlpg [eax + 0x100], invlpg [rax] with REX, and prefixes.
+            (&[0x0f, 0x01, 0x16, 0x40, 0x7c], Mode::Bits16),
+            (&[0x0f, 0x01, 0x7f, 0x10], Mode::Bits16),
+            (&[0x0f, 0x01, 0x3c, 0x24], Mode::Bits32),
+            (&[0x0f, 0x01, 0x3c, 0x05, 0, 0x10, 0, 0], Mode::Bits32),
+            (&[0x0f, 0x01, 0x3d, 0, 1, 0, 0], Mode::Bits32),
+            (&[0x0f, 0x01, 0xb8, 0, 1, 0, 0], Mode::Bits32),
+            (&[0x48, 0x0f, 0x01, 0x38], Mode::Bits64),
+            (&[0x66, 0x0f, 0x32], Mode::Bits16),
+            (&[0x2e, 0x0f, 0x01, 0x38], Mode::Bits32),
+        ];
+        for (bytes, mode) in full {
+            assert_eq!(usize::from(decode(bytes, mode).unwrap().len), bytes.len());
+            for n in 0..bytes.len() {
+                assert!(decode(&bytes[..n], mode).is_err());
+            }
+        }
+    }
+
     #[test]
     fn control_register_moves() {
         // mov cr3, rax / mov rax, cr3 / mov cr4, r9 / mov r12, cr0.
@@ -414,16 +445,20 @@ mod tests {
         assert_eq!(op(&[0x0f, 0x09], Mode::Bits64), (2, Op::CacheFlush, 8));
         // lgdt [0x7c40]: 16-bit operand (24 bits of base) unless 66.
         let i = decode(&[0x0f, 0x01, 0x16, 0x40, 0x7c], Mode::Bits16).unwrap();
-        let Op::Lgdt(m) = i.op else { panic!() };
+        let m = memory_of(i.op).unwrap();
+        assert_eq!(i.op, Op::Lgdt(m));
         assert_eq!((i.len, i.size, m.base, m.disp), (5, 2, None, 0x7c40));
         let i = decode(&[0x66, 0x0f, 0x01, 0x1f], Mode::Bits16).unwrap();
-        let Op::Lidt(m) = i.op else { panic!() };
-        assert_eq!((i.len, i.size, m.base), (4, 4, Some(3)));
+        let m = memory_of(i.op).unwrap();
+        assert_eq!(i.op, Op::Lidt(m));
+        assert_eq!((i.len, i.size, m.base, m.addr_size), (4, 4, Some(3), 2));
         let i = decode(&[0x0f, 0x01, 0x18], Mode::Bits32).unwrap();
-        assert_eq!((i.size, m.addr_size), (4, 2));
+        let m = memory_of(i.op).unwrap();
+        assert_eq!((i.op, i.size, m.addr_size), (Op::Lidt(m), 4, 4));
         let i = decode(&[0x0f, 0x01, 0x10], Mode::Bits64).unwrap();
-        assert!(matches!(i.op, Op::Lgdt(_)));
-        assert_eq!(i.size, 8);
+        let m = memory_of(i.op).unwrap();
+        assert_eq!((i.op, i.size, m.addr_size), (Op::Lgdt(m), 8, 8));
+        assert_eq!(memory_of(Op::Hlt), None);
         // smsw keeps 4 bytes in 64-bit code without REX.W; lgdt of a
         // register is not an instruction.
         assert_eq!(op(&[0x0f, 0x01, 0xe3], Mode::Bits64).2, 4);
@@ -446,7 +481,8 @@ mod tests {
 
     fn invlpg(bytes: &[u8], mode: Mode) -> (u8, Memory, u64) {
         let i = decode(bytes, mode).unwrap();
-        let Op::Invlpg(m) = i.op else { panic!() };
+        let m = memory_of(i.op).unwrap();
+        assert_eq!(i.op, Op::Invlpg(m));
         (i.len, m, m.linear(mode, &regs, 0x10_0000, &bases))
     }
 
