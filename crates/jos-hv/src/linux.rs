@@ -173,7 +173,11 @@ impl<'a> Kernel<'a> {
     /// loaded, and where it decompresses itself to.
     pub fn footprint_end(&self) -> u64 {
         let loaded = KERNEL_ADDR + self.payload.len() as u64;
-        let decompressed = self.pref_address.max(KERNEL_ADDR) + u64::from(self.init_size);
+        // Both fields are the image's: a bogus one must not wrap around.
+        let decompressed = self
+            .pref_address
+            .max(KERNEL_ADDR)
+            .saturating_add(u64::from(self.init_size));
         loaded.max(decompressed)
     }
 }
@@ -205,11 +209,13 @@ pub fn plan(
             ram >> 20
         ));
     }
-    if cmdline.len() as u64 >= u64::from(kernel.cmdline_size) {
+    // The kernel's limit, and the room below the kernel.
+    let cmdline_max = u64::from(kernel.cmdline_size).min(KERNEL_ADDR - CMDLINE_ADDR);
+    if cmdline.len() as u64 >= cmdline_max {
         return Err(alloc::format!(
             "command line of {} bytes; this kernel takes {} at most",
             cmdline.len(),
-            kernel.cmdline_size.saturating_sub(1)
+            cmdline_max.saturating_sub(1)
         ));
     }
     let initrd_addr = match initrd_len {
@@ -367,6 +373,33 @@ mod tests {
         );
         assert!(plan(&k, Some(u64::MAX), "", 256 << 20).is_err(), "RAM disk");
         assert_eq!(e820_map(0).get(3).map(|e| e.size), Some(0));
+        Ok(())
+    }
+
+    /// Found by fuzzing (`linux`): a `pref_address` near the top of the
+    /// address space overflowed the kernel's footprint.
+    #[test]
+    fn absurd_pref_address() -> Result<(), &'static str> {
+        let mut img = image(10);
+        put(&mut img, PREF_ADDRESS, &u64::MAX.to_le_bytes());
+        let k = Kernel::parse(&img)?;
+        assert_eq!(k.footprint_end(), u64::MAX);
+        assert!(plan(&k, None, "", u64::MAX - 1).is_err());
+        Ok(())
+    }
+
+    /// Found by the `linux` fuzz target's layout check: an image that
+    /// takes any command line got one that ran into the kernel.
+    #[test]
+    fn command_line_below_the_kernel() -> Result<(), &'static str> {
+        let mut img = image(10);
+        put(&mut img, CMDLINE_SIZE, &u32::MAX.to_le_bytes());
+        let k = Kernel::parse(&img)?;
+        let room = (KERNEL_ADDR - CMDLINE_ADDR) as usize;
+        let ram = 256 << 20;
+        assert!(plan(&k, None, &"x".repeat(room), ram).is_err());
+        let p = plan(&k, None, &"x".repeat(room - 1), ram).map_err(|_| "refused")?;
+        assert_eq!(CMDLINE_ADDR + p.cmdline.len() as u64, KERNEL_ADDR);
         Ok(())
     }
 }
