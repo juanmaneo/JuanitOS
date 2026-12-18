@@ -19,6 +19,8 @@ a guest or the firmware controls:
 | `freebsd` | FreeBSD ELF kernel, loader.conf, preload metadata, the     |
 |           | boot plan and the kernel environment                       |
 | `shadow`  | shadow page tables against the TLB a guest's CPU would cache |
+| `sched`   | the `VMS` configuration file, and the run queues driven as |
+|           | the processors drive them (no VM on two processors at once) |
 
 Each target checks invariants as well as "no panic" (instruction
 lengths, addresses inside guest memory, no duplicate processors, ...).

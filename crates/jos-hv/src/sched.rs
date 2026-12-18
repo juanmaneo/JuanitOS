@@ -486,6 +486,9 @@ impl Config {
             ["weight", vm, w] => {
                 let vm: usize = vm.parse().map_err(|_| "not a number")?;
                 let w: u32 = w.parse().map_err(|_| "not a number")?;
+                if vm >= MAX_VMS {
+                    return Err("VM numbers are 0 to 63");
+                }
                 if !(1..=MAX_WEIGHT).contains(&w) {
                     return Err("weights must be 1 to 65535");
                 }
@@ -869,10 +872,10 @@ mod tests {
 
         let bad = "vms x\nvms 0\nvms 65\nslice 0\nslice 1001\nslice y\n\
                    weight 1 0\nweight a 5\nweight 1 b\nweight 1 70000\n\
-                   frobnicate\nvms 3 4\n";
+                   frobnicate\nvms 3 4\nweight 64 5\n";
         let (c, problems) = Config::parse(bad);
         assert_eq!(c, Config::default());
-        assert_eq!(problems.len(), 12);
+        assert_eq!(problems.len(), 13);
         assert_eq!(problems[0], "line 1: not a number: vms x");
         assert_eq!(problems[1], "line 2: VMs must be 1 to 64: vms 0");
         assert_eq!(
@@ -884,5 +887,6 @@ mod tests {
             "line 7: weights must be 1 to 65535: weight 1 0"
         );
         assert_eq!(problems[10], "line 11: not a setting: frobnicate");
+        assert_eq!(problems[12], "line 13: VM numbers are 0 to 63: weight 64 5");
     }
 }

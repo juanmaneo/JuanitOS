@@ -106,3 +106,10 @@ path = "fuzz_targets/shadow.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "sched"
+path = "fuzz_targets/sched.rs"
+test = false
+doc = false
+bench = false
