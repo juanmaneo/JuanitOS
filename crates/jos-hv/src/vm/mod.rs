@@ -23,6 +23,7 @@
 //! every entry and while the guest sleeps.
 
 pub mod guest;
+pub mod shadow;
 pub mod svm;
 pub mod vmx;
 

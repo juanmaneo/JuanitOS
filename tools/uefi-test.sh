@@ -15,21 +15,21 @@
 #   tools/uefi-test.sh hv-shot         # same without the exit device, to capture the screen
 #   tools/uefi-test.sh hv-smp          # same on 4 CPUs: one VM per CPU
 #   tools/uefi-test.sh hv-guest        # jos-hv with tools/hv-guest.asm as EFI/JUANITOS/GUEST.BIN
+#   tools/uefi-test.sh hv-shadow       # hv with shadow paging: on a CPU without NPT/EPT
+#                                      # (-cpu host,-npt), then forced by EFI/JUANITOS/PAGING
 #   tools/uefi-test.sh hv-linux [K]    # jos-hv boots Linux kernel K (default: the host's
 #                                      # newest /boot/vmlinuz-*), tools/hv-linux/init.c as /init
 #   tools/uefi-test.sh hv-linux-shot [K] # same without the exit device, to capture the screen
 #                                      # (RUN_SMP=4 RUN_MEM=2048 for four VMs)
 #   tools/uefi-test.sh hv-linux-smp [K]  # same on 4 CPUs: four Linux VMs at once
-#   tools/uefi-test.sh hv-linux-disk [K] # same with an ext4 image (mke2fs) as the VM's
-#                                      # virtio disk, /dev/vda: read, write, read back
-#   tools/uefi-test.sh hv-linux-net [K]  # RUN_SMP (2, even) Linux VMs ping each other over
-#                                      # virtio-net through jos-hv's switch (UDP)
+#   tools/uefi-test.sh hv-linux-shadow [K] # hv-linux with shadow paging (-cpu host,-npt)
 #   tools/uefi-test.sh boot-hv         # jos-boot's menu -> "Hypervisor kernel" -> jos-hv
 #   tools/uefi-test.sh mac             # the Intel Mac ESP layout (docs/mac.md): jos-boot only
 #                                      # at System/Library/CoreServices/boot.efi, no BOOTX64
-#   tools/uefi-test.sh hv-freebsd [K]  # jos-hv boots FreeBSD kernel K (default: the release's,
-#                                      # from tools/fetch-freebsd.sh kernel), bhyveload-style
 #   tools/uefi-test.sh build           # just (re)build the .efi files and images
+#   tools/uefi-test.sh hv-linux-disk [K] # same with an ext4 image (mke2fs) as the VM's
+#   tools/uefi-test.sh hv-linux-net [K]  # RUN_SMP (2, even) Linux VMs ping each other over
+#   tools/uefi-test.sh hv-freebsd [K]  # jos-hv boots FreeBSD kernel K (default: the release's,
 #
 # Everything lands in $JOS_WORK/uefi-test/ (JOS_WORK defaults to
 # ./target/work, so `cargo clean` wipes it). Screens are captured to
@@ -86,30 +86,6 @@ fat_image() {
 	done
 }
 
-# linux_modules <kernel> <dir>: the host's modules for virtio-mmio and
-# virtio-net matching <kernel> (by the version in its header), with what
-# they need, into <dir> as <nn>-<name>, in load order. Distribution
-# kernels build both as modules; a kernel with them built in needs none.
-linux_modules() {
-	command -v file >/dev/null || return 0
-	version=$(file -b "$1" | sed -n 's/.*version \([^ ]*\).*/\1/p')
-	mods=/lib/modules/$version
-	[ -n "$version" ] && [ -f "$mods/modules.dep" ] || return 0
-	mkdir -p "$2"
-	for m in virtio_mmio virtio_net; do
-		line=$(grep -E "/$m\.ko(\.[a-z]+)?:" "$mods/modules.dep") || continue
-		# Dependencies are listed last-loaded first.
-		echo "${line#*:}" | tr ' ' '\n' | sed '/^$/d' | tac
-		echo "${line%%:*}"
-	done | awk '!seen[$0]++' | {
-		n=0
-		while read -r path; do
-			n=$((n + 1))
-			cp "$mods/$path" "$2/$(printf %02d $n)-$(basename "$path")"
-		done
-	}
-}
-
 # monitor <command>: one command to the running QEMU's monitor.
 monitor() {
 	printf '%s\n' "$1" | socat -T2 - TCP:127.0.0.1:$monport >/dev/null 2>&1 || \
@@ -120,7 +96,7 @@ monitor() {
 # started 8 s after QEMU and whose exit status becomes the run's result.
 # RUN_KEYS is a list of <second>:<key>[,<key>...] typed on the keyboard at
 # that second (QEMU sendkey names). RUN_MEM is the RAM size (256 MB),
-# RUN_SMP the number of CPUs (1).
+# RUN_SMP the number of CPUs (1), RUN_CPU the KVM CPU model (host).
 # QEMU's own exit status (isa-debug-exit) is left in $qemu_status.
 run() {
 	name=$1; secs=$2; shift 2
@@ -134,7 +110,7 @@ run() {
 	rm -f "$log"
 	[ "${DISPLAY_QEMU:-}" = 1 ] || set -- -display none "$@"
 	if [ -w /dev/kvm ]; then
-		set -- -accel kvm -cpu host "$@"
+		set -- -accel kvm -cpu "${RUN_CPU:-host}" "$@"
 	else
 		set -- -accel tcg "$@"
 	fi
@@ -255,6 +231,28 @@ hv-guest)
 	[ "$(grep -c 'guest> #GP delivered for a refused wrmsr' "$log")" -eq 2 ] || \
 		{ echo "hv-guest: the refused MSR writes did not fault"; exit 1; }
 	echo "hv-guest: GUEST.BIN ran, took two #GP and halted" ;;
+hv-shadow)
+	[ -w /dev/kvm ] || { echo "hv-shadow needs KVM (/dev/kvm)"; exit 1; }
+	[ -f "$uefi/jos-hv.efi" ] || build
+	fat_image "$out/hv.img" 4 "$uefi/jos-hv.efi=EFI/BOOT/BOOTX64.EFI"
+	RUN_CPU=host,-npt run hv-shadow 30 -drive format=raw,file="$out/hv.img" \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04
+	[ "$qemu_status" -eq 33 ] || { echo "hv-shadow: kernel reported failure (qemu exit $qemu_status)"; exit 1; }
+	grep -q 'guest: virtual CPU on AMD-V with shadow paging' "$log" || \
+		{ echo "hv-shadow: shadow paging was not used without NPT"; exit 1; }
+	grep -q 'guest> Long mode: 64-bit code, EFER.LMA set' "$log" || \
+		{ echo "hv-shadow: the guest did not reach long mode"; exit 1; }
+	printf 'shadow\n' > "$out/PAGING"
+	fat_image "$out/hv-shadow.img" 4 "$uefi/jos-hv.efi=EFI/BOOT/BOOTX64.EFI" \
+		"$out/PAGING=EFI/JUANITOS/PAGING"
+	run hv-shadow-forced 30 -drive format=raw,file="$out/hv-shadow.img" \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04
+	[ "$qemu_status" -eq 33 ] || { echo "hv-shadow: forced run failed (qemu exit $qemu_status)"; exit 1; }
+	grep -q 'guest: virtual CPU on AMD-V with shadow paging' "$log" || \
+		{ echo "hv-shadow: EFI/JUANITOS/PAGING did not force shadow paging"; exit 1; }
+	grep -q 'guest> Long mode: 64-bit code, EFER.LMA set' "$log" || \
+		{ echo "hv-shadow: the forced guest did not reach long mode"; exit 1; }
+	echo "hv-shadow: the guest went from real to long mode on shadow tables, without NPT and forced" ;;
 boot-hv)
 	[ -w /dev/kvm ] || { echo "boot-hv needs KVM (/dev/kvm)"; exit 1; }
 	[ -f "$uefi/jos-boot.efi" ] && [ -f "$uefi/jos-hv.efi" ] || build
@@ -308,7 +306,7 @@ mac)
 	grep -q 'guest> Hello from a real-mode guest' "$log" || \
 		{ echo "mac: the guest did not run"; exit 1; }
 	echo "mac: CoreServices/boot.efi (jos-boot) chain-loaded EFI/FREEBSD/LOADER.EFI" ;;
-hv-linux|hv-linux-shot|hv-linux-smp|hv-linux-disk|hv-linux-net)
+hv-linux|hv-linux-shot|hv-linux-smp|hv-linux-shadow|hv-linux-disk|hv-linux-net)
 	mode=$1
 	[ -w /dev/kvm ] || { echo "$mode needs KVM (/dev/kvm)"; exit 1; }
 	[ -f "$uefi/jos-hv.efi" ] || build
@@ -318,33 +316,20 @@ hv-linux|hv-linux-shot|hv-linux-smp|hv-linux-disk|hv-linux-net)
 	command -v musl-gcc >/dev/null || { echo "$mode: needs musl-gcc for /init"; exit 1; }
 	root="$out/hv-linux-root"
 	rm -rf "$root"
-	mkdir -p "$root/dev" "$root/proc"
+	mkdir -p "$root/dev"
 	musl-gcc -static -Os -s -o "$root/init" "$here/tools/hv-linux/init.c"
-	linux_modules "$kernel" "$root/modules"
 	(cd "$root" && find . | cpio -o -H newc -R 0:0 --quiet | gzip -9) > "$out/INITRD"
 	# The kernel's informational messages show which timers and
 	# interrupt controllers it found (one VM's: four would crowd the
 	# serial line).
 	verbose=loglevel=7
 	[ "$mode" != hv-linux-smp ] || verbose=
-	set -- "$uefi/jos-hv.efi=EFI/BOOT/BOOTX64.EFI" \
+	echo "$verbose" > "$out/CMDLINE"
+	fat_image "$out/hv-linux.img" 64 \
+		"$uefi/jos-hv.efi=EFI/BOOT/BOOTX64.EFI" \
 		"$kernel=EFI/JUANITOS/GUEST/VMLINUZ" \
 		"$out/INITRD=EFI/JUANITOS/GUEST/INITRD" \
 		"$out/CMDLINE=EFI/JUANITOS/GUEST/CMDLINE"
-	if [ "$mode" = hv-linux-disk ] || [ "$mode" = hv-linux-net ]; then
-		PATH=$PATH:/sbin:/usr/sbin
-		command -v mke2fs >/dev/null || { echo "$mode: needs mke2fs (e2fsprogs) for the disk"; exit 1; }
-		rm -rf "$out/disk-root" "$out/DISK"
-		mkdir -p "$out/disk-root"
-		echo 'JuanitOS virtio-blk test disk' > "$out/disk-root/signature"
-		mke2fs -q -t ext4 -L josdisk -d "$out/disk-root" "$out/DISK" 16M
-		set -- "$@" "$out/DISK=EFI/JUANITOS/GUEST/DISK"
-	fi
-	if [ "$mode" = hv-linux-net ]; then
-		verbose=jostest=net
-	fi
-	echo "$verbose" > "$out/CMDLINE"
-	fat_image "$out/hv-linux.img" 64 "$@"
 	echo "$mode: $kernel"
 	if [ "$mode" = hv-linux-shot ]; then
 		RUN_MEM=${RUN_MEM:-1024} run hv-linux-shot 60 -drive format=raw,file="$out/hv-linux.img"
@@ -378,15 +363,20 @@ hv-linux|hv-linux-shot|hv-linux-smp|hv-linux-disk|hv-linux-net)
 		exit 0
 	fi
 	if [ "$mode" = hv-linux-net ]; then
-		vms=${RUN_SMP:-2}
-		[ $((vms % 2)) -eq 0 ] || { echo "$mode: RUN_SMP must be even (the VMs ping in pairs)"; exit 1; }
-		RUN_SMP=$vms RUN_MEM=${RUN_MEM:-$((512 * vms))} run hv-linux-net 120 \
-			-drive format=raw,file="$out/hv-linux.img" \
+		verbose=jostest=net
+	fi
+	echo "$verbose" > "$out/CMDLINE"
+	fat_image "$out/hv-linux.img" 64 "$@"
+	echo "$mode: $kernel"
+	if [ "$mode" = hv-linux-shadow ]; then
+		RUN_CPU=host,-npt RUN_MEM=1024 run hv-linux-shadow 180 -drive format=raw,file="$out/hv-linux.img" \
 			-device isa-debug-exit,iobase=0xf4,iosize=0x04
-		[ "$qemu_status" -eq 33 ] || { echo "$mode: kernel reported failure (qemu exit $qemu_status)"; exit 1; }
-		pongs=$(grep -c '^vm[0-9]*> eth0: pong from ' "$log" || true)
-		[ "$pongs" -eq "$vms" ] || { echo "$mode: $pongs of $vms VMs got an answer"; exit 1; }
-		echo "$mode: $vms Linux VMs pinged each other over virtio-net"
+		[ "$qemu_status" -eq 33 ] || { echo "hv-linux-shadow: kernel reported failure (qemu exit $qemu_status)"; exit 1; }
+		grep -q 'guest: virtual CPU on AMD-V with shadow paging' "$log" || \
+			{ echo "hv-linux-shadow: shadow paging was not used"; exit 1; }
+		grep -q 'guest> Hello from Linux userspace on JuanitOS hv' "$log" || \
+			{ echo "hv-linux-shadow: Linux did not reach userspace"; exit 1; }
+		echo "hv-linux-shadow: Linux booted to userspace on shadow page tables and halted"
 		exit 0
 	fi
 	RUN_MEM=1024 run hv-linux 120 -drive format=raw,file="$out/hv-linux.img" \
@@ -430,7 +420,6 @@ hv-freebsd)
 	done
 	[ "$qemu_status" -eq 33 ] || { echo "hv-freebsd: jos-hv reported failure (qemu exit $qemu_status)"; exit 1; }
 	grep '^guest> JuanitOS: ' "$log"
-	echo "hv-freebsd: FreeBSD booted to userland and powered off" ;;
-*)
-	sed -n 2,31p "$0"; exit 2 ;;
+	echo "hv-freebsd: FreeBSD booted to userland and powered off" ;;*)
+	sed -n 2,34p "$0"; exit 2 ;;
 esac

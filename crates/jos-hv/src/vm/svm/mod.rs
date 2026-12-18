@@ -16,6 +16,7 @@
 //! control registers are its own: SVM switches paging modes natively.
 
 mod entry;
+mod shadow;
 mod vmcb;
 
 use alloc::string::String;
@@ -28,6 +29,7 @@ use jos_hv::msr;
 use jos_hv::seg::{Segment, StartState};
 use jos_hv::walk::Paging;
 
+use self::shadow::SvmShadow;
 use self::vmcb::*;
 use crate::cpu;
 use crate::mem::PhysMemory;
@@ -43,6 +45,13 @@ const NPF_IN_WALK: u64 = 1 << 33;
 /// default size.
 const ATTRIB_L: u16 = 1 << 9;
 const ATTRIB_DB: u16 = 1 << 10;
+/// The guest's address-space ID.
+const ASID: u32 = 1;
+
+/// CPUID 8000_000A EDX: nested paging.
+fn has_npt() -> bool {
+    cpu::cpuid(0x8000_000a, 0).edx & 1 != 0
+}
 
 /// Is AMD-V there and usable? Returns what was found, for the log.
 pub fn probe() -> Result<Vec<String>, String> {
@@ -59,13 +68,16 @@ pub fn probe() -> Result<Vec<String>, String> {
         ));
     }
     let features = cpu::cpuid(0x8000_000a, 0);
-    if features.edx & 1 == 0 {
-        return Err(String::from("no nested paging"));
-    }
+    let npt = has_npt();
     Ok(alloc::vec![alloc::format!(
-        "SVM revision {}, {} ASIDs, nested paging{}",
+        "SVM revision {}, {} ASIDs, {}{}",
         features.eax & 0xff,
         features.ebx,
+        if vm::shadow::wanted(npt) {
+            vm::shadow::reason(npt)
+        } else {
+            "nested paging"
+        },
         if features.edx & (1 << 3) != 0 {
             ", next-RIP save"
         } else {
@@ -82,6 +94,8 @@ pub struct SvmVcpu {
     exit_code: u64,
     exit_info1: u64,
     exit_info2: u64,
+    /// Shadow paging, without nested paging.
+    shadow: Option<SvmShadow>,
 }
 
 /// # Safety
@@ -122,13 +136,21 @@ impl SvmVcpu {
             core::arch::asm!("vmsave rax", in("rax") host_vmcb, options(nostack));
         }
 
+        let shadow = if vm::shadow::wanted(has_npt()) {
+            Some(SvmShadow::new(pm, gm, start.cr0)?)
+        } else {
+            None
+        };
         // Every SVM CPU with nested paging walks 2 MiB nested pages.
-        let npt_pml4 = vm::map_guest_memory(
-            pm,
-            gm,
-            layout::npt_table_entry,
-            Leaf::Huge(layout::npt_leaf_2m),
-        )?;
+        let npt_pml4 = match shadow {
+            Some(_) => 0,
+            None => vm::map_guest_memory(
+                pm,
+                gm,
+                layout::npt_table_entry,
+                Leaf::Huge(layout::npt_leaf_2m),
+            )?,
+        };
         let has_nrip = cpu::cpuid(0x8000_000a, 0).edx & (1 << 3) != 0;
 
         // SAFETY: `vmcb` is a zeroed page of ours; every offset is a
@@ -161,8 +183,8 @@ impl SvmVcpu {
             );
             write::<u64>(vmcb, IOPM_BASE_PA, iopm);
             write::<u64>(vmcb, MSRPM_BASE_PA, msrpm);
-            write::<u32>(vmcb, GUEST_ASID, 1);
-            write::<u64>(vmcb, NP_ENABLE, 1);
+            write::<u32>(vmcb, GUEST_ASID, ASID);
+            write::<u64>(vmcb, NP_ENABLE, u64::from(shadow.is_none()));
             write::<u64>(vmcb, N_CR3, npt_pml4);
             write::<u64>(vmcb, V_INTR, V_INTR_MASKING);
 
@@ -196,7 +218,7 @@ impl SvmVcpu {
             write::<u64>(vmcb, G_PAT, 0x0007_0406_0007_0406);
         }
 
-        Ok(SvmVcpu {
+        let mut vcpu = SvmVcpu {
             regs: GuestRegs {
                 rsi: start.rsi,
                 ..GuestRegs::default()
@@ -207,7 +229,12 @@ impl SvmVcpu {
             exit_code: 0,
             exit_info1: 0,
             exit_info2: 0,
-        })
+            shadow,
+        };
+        if vcpu.shadow.is_some() {
+            vcpu.enable_shadow();
+        }
+        Ok(vcpu)
     }
 
     fn field(&self, offset: u64) -> u64 {
@@ -223,7 +250,10 @@ impl SvmVcpu {
 
 impl Vcpu for SvmVcpu {
     fn name(&self) -> &'static str {
-        "AMD-V"
+        match self.shadow {
+            Some(_) => "AMD-V with shadow paging",
+            None => "AMD-V with nested paging",
+        }
     }
 
     fn regs(&mut self) -> &mut GuestRegs {
@@ -231,6 +261,7 @@ impl Vcpu for SvmVcpu {
     }
 
     fn run(&mut self) -> Result<Exit, String> {
+        self.flush_shadow_tlb();
         // SAFETY: the VMCB built in `new`, with the host state saved there.
         unsafe {
             write::<u64>(self.vmcb, RAX, self.regs.rax);
@@ -242,11 +273,18 @@ impl Vcpu for SvmVcpu {
         self.exit_info1 = self.field(EXITINFO1);
         self.exit_info2 = self.field(EXITINFO2);
         // An event the exit cut short is delivered at the next entry;
-        // whatever was injected for this one is spent.
+        // whatever was injected for this one is spent. A software one
+        // (`int n`, `int3`, `into`) is not: RIP is still on the
+        // instruction, which raises it again.
         let interrupted = self.field(EXITINTINFO);
+        let soft = match (interrupted >> 8) & 7 {
+            3 => matches!(interrupted & 0xff, 3 | 4),
+            4 => true,
+            _ => false,
+        };
         self.set_field(
             EVENTINJ,
-            if interrupted & EVENT_VALID != 0 {
+            if interrupted & EVENT_VALID != 0 && !soft {
                 interrupted
             } else {
                 0
@@ -276,6 +314,7 @@ impl Vcpu for SvmVcpu {
                 self.exit_info2,
                 self.exit_info1
             )),
+            code if self.shadow.is_some() && shadow::intercepted(code) => self.shadow_exit(code),
             EXIT_INVALID => ExitKind::Unhandled(String::from("VMRUN rejected the VMCB")),
             _ => ExitKind::Unhandled(alloc::format!(
                 "{name} (code {code:#x}, info {:#x}/{:#x})",
@@ -334,6 +373,9 @@ impl Vcpu for SvmVcpu {
     }
 
     fn paging(&self) -> Paging {
+        if let Some(s) = &self.shadow {
+            return s.mmu().guest();
+        }
         Paging {
             cr0: self.field(CR0),
             cr3: self.field(CR3),
@@ -360,7 +402,13 @@ impl Vcpu for SvmVcpu {
 
     fn msr(&mut self, which: u32, write: Option<u64>) -> Result<MsrAccess, String> {
         Ok(match (which, write) {
-            (msr::EFER, None) => MsrAccess::Read(self.field(EFER) & !EFER_SVME),
+            (msr::EFER, None) => MsrAccess::Read(self.paging().efer & !EFER_SVME),
+            (msr::EFER, Some(value)) if self.shadow.is_some() => {
+                match self.shadow_efer_write(value) {
+                    Some(true) => MsrAccess::Written,
+                    _ => MsrAccess::Fault,
+                }
+            }
             (msr::EFER, Some(value)) => {
                 let current = self.field(EFER) & !EFER_SVME;
                 let paging = self.field(CR0) & msr::CR0_PG != 0;
@@ -435,7 +483,7 @@ impl Vcpu for SvmVcpu {
     fn describe(&self) -> Vec<String> {
         // SAFETY: the VMCB is ours.
         let sel = |at: u64| unsafe { read::<u16>(self.vmcb, at + SEG_SELECTOR) };
-        alloc::vec![
+        let mut lines = alloc::vec![
             alloc::format!(
                 "cs:rip={:#x}:{:#x} ss:rsp={:#x}:{:#x} rflags={:#x}",
                 sel(SEG_CS),
@@ -466,6 +514,10 @@ impl Vcpu for SvmVcpu {
                 self.exit_info1,
                 self.exit_info2
             ),
-        ]
+        ];
+        if let Some(s) = &self.shadow {
+            lines.push(s.mmu().describe());
+        }
+        lines
     }
 }

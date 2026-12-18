@@ -436,6 +436,7 @@ fn run() -> bool {
         vendor.name(),
         cpu::physical_address_bits()
     );
+    vm::shadow::read_setting();
     let found = match vm::probe(vendor) {
         Ok(found) => found,
         Err(e) => {
