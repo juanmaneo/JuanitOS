@@ -20,6 +20,10 @@
 #   tools/uefi-test.sh hv-linux-shot [K] # same without the exit device, to capture the screen
 #                                      # (RUN_SMP=4 RUN_MEM=2048 for four VMs)
 #   tools/uefi-test.sh hv-linux-smp [K]  # same on 4 CPUs: four Linux VMs at once
+#   tools/uefi-test.sh hv-linux-disk [K] # same with an ext4 image (mke2fs) as the VM's
+#                                      # virtio disk, /dev/vda: read, write, read back
+#   tools/uefi-test.sh hv-linux-net [K]  # RUN_SMP (2, even) Linux VMs ping each other over
+#                                      # virtio-net through jos-hv's switch (UDP)
 #   tools/uefi-test.sh boot-hv         # jos-boot's menu -> "Hypervisor kernel" -> jos-hv
 #   tools/uefi-test.sh mac             # the Intel Mac ESP layout (docs/mac.md): jos-boot only
 #                                      # at System/Library/CoreServices/boot.efi, no BOOTX64
@@ -78,6 +82,30 @@ fat_image() {
 		done
 		mcopy -i "$img" -o "$src" "::$dst"
 	done
+}
+
+# linux_modules <kernel> <dir>: the host's modules for virtio-mmio and
+# virtio-net matching <kernel> (by the version in its header), with what
+# they need, into <dir> as <nn>-<name>, in load order. Distribution
+# kernels build both as modules; a kernel with them built in needs none.
+linux_modules() {
+	command -v file >/dev/null || return 0
+	version=$(file -b "$1" | sed -n 's/.*version \([^ ]*\).*/\1/p')
+	mods=/lib/modules/$version
+	[ -n "$version" ] && [ -f "$mods/modules.dep" ] || return 0
+	mkdir -p "$2"
+	for m in virtio_mmio virtio_net; do
+		line=$(grep -E "/$m\.ko(\.[a-z]+)?:" "$mods/modules.dep") || continue
+		# Dependencies are listed last-loaded first.
+		echo "${line#*:}" | tr ' ' '\n' | sed '/^$/d' | tac
+		echo "${line%%:*}"
+	done | awk '!seen[$0]++' | {
+		n=0
+		while read -r path; do
+			n=$((n + 1))
+			cp "$mods/$path" "$2/$(printf %02d $n)-$(basename "$path")"
+		done
+	}
 }
 
 # monitor <command>: one command to the running QEMU's monitor.
@@ -278,7 +306,7 @@ mac)
 	grep -q 'guest> Hello from a real-mode guest' "$log" || \
 		{ echo "mac: the guest did not run"; exit 1; }
 	echo "mac: CoreServices/boot.efi (jos-boot) chain-loaded EFI/FREEBSD/LOADER.EFI" ;;
-hv-linux|hv-linux-shot|hv-linux-smp)
+hv-linux|hv-linux-shot|hv-linux-smp|hv-linux-disk|hv-linux-net)
 	mode=$1
 	[ -w /dev/kvm ] || { echo "$mode needs KVM (/dev/kvm)"; exit 1; }
 	[ -f "$uefi/jos-hv.efi" ] || build
@@ -288,20 +316,33 @@ hv-linux|hv-linux-shot|hv-linux-smp)
 	command -v musl-gcc >/dev/null || { echo "$mode: needs musl-gcc for /init"; exit 1; }
 	root="$out/hv-linux-root"
 	rm -rf "$root"
-	mkdir -p "$root/dev"
+	mkdir -p "$root/dev" "$root/proc"
 	musl-gcc -static -Os -s -o "$root/init" "$here/tools/hv-linux/init.c"
+	linux_modules "$kernel" "$root/modules"
 	(cd "$root" && find . | cpio -o -H newc -R 0:0 --quiet | gzip -9) > "$out/INITRD"
 	# The kernel's informational messages show which timers and
 	# interrupt controllers it found (one VM's: four would crowd the
 	# serial line).
 	verbose=loglevel=7
 	[ "$mode" != hv-linux-smp ] || verbose=
-	echo "$verbose" > "$out/CMDLINE"
-	fat_image "$out/hv-linux.img" 64 \
-		"$uefi/jos-hv.efi=EFI/BOOT/BOOTX64.EFI" \
+	set -- "$uefi/jos-hv.efi=EFI/BOOT/BOOTX64.EFI" \
 		"$kernel=EFI/JUANITOS/GUEST/VMLINUZ" \
 		"$out/INITRD=EFI/JUANITOS/GUEST/INITRD" \
 		"$out/CMDLINE=EFI/JUANITOS/GUEST/CMDLINE"
+	if [ "$mode" = hv-linux-disk ] || [ "$mode" = hv-linux-net ]; then
+		PATH=$PATH:/sbin:/usr/sbin
+		command -v mke2fs >/dev/null || { echo "$mode: needs mke2fs (e2fsprogs) for the disk"; exit 1; }
+		rm -rf "$out/disk-root" "$out/DISK"
+		mkdir -p "$out/disk-root"
+		echo 'JuanitOS virtio-blk test disk' > "$out/disk-root/signature"
+		mke2fs -q -t ext4 -L josdisk -d "$out/disk-root" "$out/DISK" 16M
+		set -- "$@" "$out/DISK=EFI/JUANITOS/GUEST/DISK"
+	fi
+	if [ "$mode" = hv-linux-net ]; then
+		verbose=jostest=net
+	fi
+	echo "$verbose" > "$out/CMDLINE"
+	fat_image "$out/hv-linux.img" 64 "$@"
 	echo "$mode: $kernel"
 	if [ "$mode" = hv-linux-shot ]; then
 		RUN_MEM=${RUN_MEM:-1024} run hv-linux-shot 60 -drive format=raw,file="$out/hv-linux.img"
@@ -318,6 +359,31 @@ hv-linux|hv-linux-shot|hv-linux-smp)
 		echo "hv-linux-smp: four Linux VMs on four CPUs booted to userspace and halted"
 		exit 0
 	fi
+	if [ "$mode" = hv-linux-disk ]; then
+		RUN_MEM=1024 run hv-linux-disk 120 -drive format=raw,file="$out/hv-linux.img" \
+			-device isa-debug-exit,iobase=0xf4,iosize=0x04
+		[ "$qemu_status" -eq 33 ] || { echo "$mode: kernel reported failure (qemu exit $qemu_status)"; exit 1; }
+		for want in 'guest> Hello over virtio-console (hvc0)' \
+			'guest> vda: 16384 KiB, superblock magic 0xef53, label "josdisk"' \
+			'guest> vda: /signature: JuanitOS virtio-blk test disk' \
+			'guest> vda: wrote, flushed, remounted and read back: written through virtio-blk'; do
+			grep -qF "$want" "$log" || { echo "$mode: missing: $want"; exit 1; }
+		done
+		echo "$mode: Linux used its virtio disk (ext4 read, write, read back) and hvc0"
+		exit 0
+	fi
+	if [ "$mode" = hv-linux-net ]; then
+		vms=${RUN_SMP:-2}
+		[ $((vms % 2)) -eq 0 ] || { echo "$mode: RUN_SMP must be even (the VMs ping in pairs)"; exit 1; }
+		RUN_SMP=$vms RUN_MEM=${RUN_MEM:-$((512 * vms))} run hv-linux-net 120 \
+			-drive format=raw,file="$out/hv-linux.img" \
+			-device isa-debug-exit,iobase=0xf4,iosize=0x04
+		[ "$qemu_status" -eq 33 ] || { echo "$mode: kernel reported failure (qemu exit $qemu_status)"; exit 1; }
+		pongs=$(grep -c '^vm[0-9]*> eth0: pong from ' "$log" || true)
+		[ "$pongs" -eq "$vms" ] || { echo "$mode: $pongs of $vms VMs got an answer"; exit 1; }
+		echo "$mode: $vms Linux VMs pinged each other over virtio-net"
+		exit 0
+	fi
 	RUN_MEM=1024 run hv-linux 120 -drive format=raw,file="$out/hv-linux.img" \
 		-device isa-debug-exit,iobase=0xf4,iosize=0x04
 	[ "$qemu_status" -eq 33 ] || { echo "hv-linux: kernel reported failure (qemu exit $qemu_status)"; exit 1; }
@@ -331,5 +397,5 @@ hv-linux|hv-linux-shot|hv-linux-smp)
 	done
 	echo "hv-linux: Linux booted to userspace on its APICs and halted" ;;
 *)
-	sed -n 2,27p "$0"; exit 2 ;;
+	sed -n 2,31p "$0"; exit 2 ;;
 esac
