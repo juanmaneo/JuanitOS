@@ -30,7 +30,7 @@ impl GuestConsole {
             b'\n' => Some(self.take()),
             b'\t' => {
                 self.line.push(' ');
-                None
+                self.overflow()
             }
             0x20..=0x7e => {
                 self.line.push(char::from(byte));
@@ -97,5 +97,14 @@ mod tests {
             assert_eq!(c.push(0x80), None);
         }
         assert_eq!(c.push(0x80).map(|s| s.len()), Some(MAX_LINE));
+    }
+
+    #[test]
+    fn tabs_are_cut_too() {
+        // A guest writing only tabs must not grow the line without bound.
+        let mut c = GuestConsole::new();
+        let cut = (0..3 * MAX_LINE).filter_map(|_| c.push(b'\t')).count();
+        assert_eq!(cut, 3);
+        assert_eq!(c.flush(), None);
     }
 }
