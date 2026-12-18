@@ -91,5 +91,11 @@ bench = false
 name = "switch"
 path = "fuzz_targets/switch.rs"
 test = false
+bench = false
+
+[[bin]]
+name = "freebsd"
+path = "fuzz_targets/freebsd.rs"
+test = false
 doc = false
 bench = false

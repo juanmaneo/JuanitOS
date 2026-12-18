@@ -6,7 +6,8 @@ a guest or the firmware controls:
 
 | Target    | What it feeds                                              |
 |-----------|------------------------------------------------------------|
-| `decode`  | MMIO instruction decoder and emulation, against iced-x86   |
+| `decode`  | MMIO instruction decoder and emulation (ALU ops and flags  |
+|           | too), against iced-x86 and reference arithmetic            |
 | `walk`    | guest page walk and virtual reads over fuzzed guest RAM    |
 | `acpi`    | RSDP / RSDT / XSDT / MADT discovery over fuzzed memory     |
 | `linux`   | bzImage header parsing and the boot plan                   |
@@ -15,6 +16,8 @@ a guest or the firmware controls:
 | `memmap`  | the frame map and allocator from a UEFI memory map         |
 | `cpu`     | CPUID, MSRs and their intercept bitmaps, CR0/EFER/PAT/XCR0 |
 | `switch`  | the Ethernet switch between the VMs' network cards         |
+| `freebsd` | FreeBSD ELF kernel, loader.conf, preload metadata, the     |
+|           | boot plan and the kernel environment                       |
 
 Each target checks invariants as well as "no panic" (instruction
 lengths, addresses inside guest memory, no duplicate processors, ...).
