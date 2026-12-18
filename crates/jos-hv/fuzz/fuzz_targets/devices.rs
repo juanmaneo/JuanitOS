@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! The guest's PC (PIC, PIT, RTC, UART, port B, PCI, reset, debug
-//! console) driven by a sequence of port reads and writes, device-memory
-//! accesses, interrupt acknowledges and time passing (sometimes a little
-//! backwards, as TSCs of two processors may disagree), from a fuzzed
-//! firmware clock. Beyond not panicking, the platform must answer with
-//! the access size, keep console lines short and printable, acknowledge
-//! exactly when it says an interrupt is pending, and never schedule its
+//! console, ACPI PM registers, local and I/O APIC) driven by a sequence
+//! of port reads and writes, device-memory accesses (mostly to the two
+//! APICs), MSR accesses, interrupt acknowledges and time passing
+//! (sometimes a little backwards, as TSCs of two processors may
+//! disagree), from a fuzzed firmware clock. Beyond not panicking, the
+//! platform must answer with the access size, keep console lines short
+//! and printable, acknowledge exactly when it says an interrupt is
+//! pending, claim exactly the local APIC's MSRs, and never schedule its
 //! next event in the past: the run loop would spin on it.
 
 #![no_main]
 
 use arbitrary::Arbitrary;
+use jos_hv::msr::{self, Answer};
 use jos_hv::platform::{Clock, Effect, Platform};
 use jos_hv::rtc::DateTime;
+use jos_hv::{ioapic, lapic};
 use libfuzzer_sys::fuzz_target;
 
 #[derive(Arbitrary, Debug)]
@@ -45,7 +49,44 @@ enum Port {
     DebugCon,
     Elcr(bool),
     Pci(u8),
+    Pm(u8),
     Any(u16),
+}
+
+#[derive(Arbitrary, Debug)]
+enum Address {
+    Lapic(u16),
+    IoApic(u8),
+    Any(u64),
+}
+
+impl Address {
+    fn gpa(&self) -> u64 {
+        match *self {
+            Address::Lapic(offset) => lapic::DEFAULT_BASE + u64::from(offset & 0xfff),
+            Address::IoApic(offset) => ioapic::BASE + u64::from(offset & 0x3f),
+            Address::Any(gpa) => gpa,
+        }
+    }
+}
+
+#[derive(Arbitrary, Debug)]
+enum Msr {
+    ApicBase,
+    TscDeadline,
+    X2Apic(u8),
+    Any(u32),
+}
+
+impl Msr {
+    fn number(&self) -> u32 {
+        match *self {
+            Msr::ApicBase => msr::APIC_BASE,
+            Msr::TscDeadline => msr::TSC_DEADLINE,
+            Msr::X2Apic(n) => 0x800 + u32::from(n),
+            Msr::Any(n) => n,
+        }
+    }
 }
 
 impl Port {
@@ -60,6 +101,7 @@ impl Port {
             Port::DebugCon => 0xe9,
             Port::Elcr(high) => 0x4d0 + u16::from(high),
             Port::Pci(n) => 0xcf8 + u16::from(n % 8),
+            Port::Pm(n) => 0x600 + u16::from(n % 12),
             Port::Any(p) => p,
         }
     }
@@ -84,13 +126,18 @@ enum Op {
     Update,
     Acknowledge,
     MmioRead {
-        gpa: u64,
+        at: Address,
         size: u8,
     },
     MmioWrite {
-        gpa: u64,
+        at: Address,
         size: u8,
         value: u64,
+    },
+    /// `rdmsr` if `write` is `None`, else `wrmsr`.
+    Msr {
+        which: Msr,
+        write: Option<u64>,
     },
     Flush,
 }
@@ -159,10 +206,21 @@ fuzz_target!(|input: Input| {
                 let pending = pc.interrupt_pending();
                 assert_eq!(pc.acknowledge().is_some(), pending);
             }
-            Op::MmioRead { gpa, size } => {
-                assert!(pc.mmio_read(*gpa, *size, tsc) <= mask(*size));
+            Op::MmioRead { at, size } => {
+                assert!(pc.mmio_read(at.gpa(), *size, tsc) <= mask(*size));
             }
-            Op::MmioWrite { gpa, size, value } => pc.mmio_write(*gpa, *size, *value, tsc),
+            Op::MmioWrite { at, size, value } => pc.mmio_write(at.gpa(), *size, *value, tsc),
+            Op::Msr { which, write } => {
+                let n = which.number();
+                let answer = pc.msr(n, *write, tsc);
+                let apic = n == msr::APIC_BASE
+                    || n == msr::TSC_DEADLINE
+                    || lapic::X2APIC_MSRS.contains(&n);
+                assert_eq!(answer != Answer::NotMine, apic, "MSR {n:#x}: {answer:?}");
+                if lapic::X2APIC_MSRS.contains(&n) {
+                    assert_eq!(answer, Answer::Fault, "no x2APIC");
+                }
+            }
             Op::Flush => {
                 if let Some(l) = pc.flush_console() {
                     line(&l);
