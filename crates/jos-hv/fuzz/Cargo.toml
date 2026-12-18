@@ -96,6 +96,11 @@ bench = false
 [[bin]]
 name = "freebsd"
 path = "fuzz_targets/freebsd.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "shadow"
 path = "fuzz_targets/shadow.rs"
 test = false
