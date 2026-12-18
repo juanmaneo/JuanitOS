@@ -545,8 +545,9 @@ fn run() -> bool {
     // 7. The summary.
     println!();
     let mut ok = true;
+    let detail = reports.len() == 1;
     for report in &reports {
-        ok &= summarize(report, tsc_hz);
+        ok &= summarize(report, tsc_hz, detail);
     }
     let (used, free) = heap::usage();
     println!(
@@ -559,8 +560,10 @@ fn run() -> bool {
     ok
 }
 
-/// Print how a VM ended; `true` if its guest halted.
-fn summarize(report: &Report, tsc_hz: u64) -> bool {
+/// Print how a VM ended; `true` if its guest halted. Its last state and
+/// exits follow if `detail` or if it did not halt (on several VMs, that
+/// is all the screen has room for).
+fn summarize(report: &Report, tsc_hz: u64, detail: bool) -> bool {
     let Report {
         label,
         outcome,
@@ -590,6 +593,9 @@ fn summarize(report: &Report, tsc_hz: u64) -> bool {
             false
         }
     };
+    if ok && !detail {
+        return true;
+    }
     for line in cpu {
         println!("  {line}");
     }

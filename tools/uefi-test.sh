@@ -18,6 +18,7 @@
 #   tools/uefi-test.sh hv-linux [K]    # jos-hv boots Linux kernel K (default: the host's
 #                                      # newest /boot/vmlinuz-*), tools/hv-linux/init.c as /init
 #   tools/uefi-test.sh hv-linux-shot [K] # same without the exit device, to capture the screen
+#                                      # (RUN_SMP=4 RUN_MEM=2048 for four VMs)
 #   tools/uefi-test.sh hv-linux-smp [K]  # same on 4 CPUs: four Linux VMs at once
 #   tools/uefi-test.sh boot-hv         # jos-boot's menu -> "Hypervisor kernel" -> jos-hv
 #   tools/uefi-test.sh build           # just (re)build the .efi files and images
@@ -261,7 +262,7 @@ hv-linux|hv-linux-shot|hv-linux-smp)
 		"$out/INITRD=EFI/JUANITOS/GUEST/INITRD"
 	echo "$mode: $kernel"
 	if [ "$mode" = hv-linux-shot ]; then
-		RUN_MEM=1024 run hv-linux-shot 60 -drive format=raw,file="$out/hv-linux.img"
+		RUN_MEM=${RUN_MEM:-1024} run hv-linux-shot 60 -drive format=raw,file="$out/hv-linux.img"
 		exit 0
 	fi
 	if [ "$mode" = hv-linux-smp ]; then
@@ -280,5 +281,5 @@ hv-linux|hv-linux-shot|hv-linux-smp)
 		{ echo "hv-linux: Linux did not reach userspace"; exit 1; }
 	echo "hv-linux: Linux booted to userspace and halted" ;;
 *)
-	sed -n 2,24p "$0"; exit 2 ;;
+	sed -n 2,25p "$0"; exit 2 ;;
 esac
