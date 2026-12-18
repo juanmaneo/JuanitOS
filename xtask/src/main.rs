@@ -316,6 +316,23 @@ fn lint(ctx: &Ctx) -> anyhow::Result<()> {
     } else {
         println!("note: `rustup target add {UEFI}` to lint the UEFI crates");
     }
+    // Their host-side library and its tests are code too: same rules.
+    for dir in UEFI_LIB_TESTED {
+        cargo(
+            ctx,
+            &ctx.root.join(dir),
+            &[
+                "clippy",
+                "--lib",
+                "--tests",
+                "--target",
+                host_target(),
+                "--",
+                "-D",
+                "warnings",
+            ],
+        )?;
+    }
     if has_target(KERNEL) {
         let args = ["clippy", "-p", "jos-ventoy-chain", "--target", KERNEL];
         cargo(
