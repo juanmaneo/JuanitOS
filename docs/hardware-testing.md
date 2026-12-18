@@ -26,7 +26,7 @@ Keep a second USB stick formatted as FAT32 to bring the report back.
 
 ## 3. Boot and watch the icons
 
-Pick the stick in the firmware's boot menu (often F12, or Option on Apple firmware). The boot card shows six icons that light up in turn. The last one lit tells you how far the boot got ([boot](boot-splash.md)).
+Pick the stick in the firmware's boot menu. That is often F12; on a Mac, hold Option and pick "JuanitOS" ([Mac](mac.md)). The boot card shows six icons that light up in turn. The last one lit tells you how far the boot got ([boot](boot-splash.md)).
 
 | Last icon lit | What runs next | If it stops there |
 |---------------|----------------|-------------------|

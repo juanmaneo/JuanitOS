@@ -19,7 +19,7 @@ The ISO boots two ways. UEFI runs the graphical installer, and legacy BIOS runs 
 
 - **Ventoy's direct boot:** some firmware, such as Apple's 64-bit EFI, only boots Ventoy in GRUB2 mode. For those, copy the `.iso.vcfg` file that `jos-release iso` writes next to the ISO. Ventoy then offers a *direct kernel boot* entry. It skips the graphical boot, so there is no splash until the system starts.
 
-- **Intel Macs (2006 to 2017):** write the ISO with `dd`, then hold Option at the chime. The stick appears as "EFI Boot". Apple firmware can hide text output, so the installer switches the console to graphics mode before it draws. The earliest models with 32-bit EFI boot the text installer.
+- **Intel Macs:** write the ISO with `dd`, then hold Option at the chime. The stick appears as "JuanitOS", with its icon. Apple firmware can hide text output, so the installer switches the console to graphics mode before it draws. The 2006–2007 models with 32-bit EFI are not supported. See [JuanitOS on an Intel Mac](mac.md).
 
 ## The steps
 
