@@ -421,6 +421,7 @@ fn esp(host: &Host) -> (PathBuf, PathBuf) {
     put(root.join("boot/jos-boot.efi"), &pe::tests::image(false));
     put(root.join("boot/loader.efi"), &other_image());
     put(esp.join(dom0::ESP_SHARED), &pe::tests::image(false));
+    put(esp.join(dom0::ESP_MAC_BOOT), &pe::tests::image(false));
     put(esp.join(dom0::ESP_LOADER), &other_image());
     put(esp.join(dom0::ESP_DEFAULT), b"chuck's boot manager");
     (root, esp)
@@ -439,17 +440,23 @@ fn only_the_juanitos_boot_files_are_signed() {
         [
             (dom0::ESP_DEFAULT.to_string(), Signature::None),
             (dom0::ESP_SHARED.to_string(), Signature::None),
+            (dom0::ESP_MAC_BOOT.to_string(), Signature::None),
             (dom0::ESP_LOADER.to_string(), Signature::None),
         ]
     );
 
     // Twice: a signed file is still the same boot file.
     for _ in 0..2 {
-        assert_eq!(sb.sign_esp(&esp, &root).unwrap(), 2);
+        assert_eq!(sb.sign_esp(&esp, &root).unwrap(), 3);
         let status = sb.status(&esp);
         assert_eq!(
             status.images.iter().map(|(_, s)| *s).collect::<Vec<_>>(),
-            [Signature::None, Signature::Ours, Signature::Ours]
+            [
+                Signature::None,
+                Signature::Ours,
+                Signature::Ours,
+                Signature::Ours
+            ]
         );
         assert_eq!(fs::read(esp.join(dom0::ESP_DEFAULT)).unwrap(), foreign);
     }

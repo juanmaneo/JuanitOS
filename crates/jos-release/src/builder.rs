@@ -848,7 +848,10 @@ impl<'a> Builder<'a> {
             || root
                 .join(dom0::JOS_HV_EFI.trim_start_matches('/'))
                 .is_file();
-        for (src, dst) in dom0::esp_files(has_jos_boot, has_ia32, has_hv) {
+        let has_mac = dom0::MAC_FILES
+            .iter()
+            .all(|(src, _)| root.join(src.trim_start_matches('/')).is_file());
+        for (src, dst) in dom0::esp_files(has_jos_boot, has_ia32, has_hv, has_mac) {
             self.fs
                 .copy(&root.join(src.trim_start_matches('/')), &esp_dir.join(dst))?;
         }
@@ -874,8 +877,9 @@ impl<'a> Builder<'a> {
         // the disc's file system finds them there (Ventoy looks for
         // EFI/BOOT/BOOTX64.EFI, as Debian and Ubuntu media provide), and
         // jos-boot loads the loader from its own volume, so the loader must
-        // be visible there too.
-        self.fs.copy_tree(&esp_dir, &root, &[])?;
+        // be visible there too. The Mac Startup Manager's files stay on
+        // the ESP: the live root has no use for them.
+        self.fs.copy_tree(&esp_dir, &root, &MAC_ONLY)?;
 
         let bios = p.bios && root.join("boot/cdboot").is_file();
         let args = iso_args(p, &root, &esp_img, &iso, bios);
@@ -1275,6 +1279,10 @@ impl Builder<'_> {
         Ok(())
     }
 }
+
+/// The top of the ESP entries [`dom0::MAC_FILES`] and
+/// [`dom0::ESP_MAC_BOOT`] add, which the ISO 9660 root leaves out.
+const MAC_ONLY: [&str; 2] = ["System", ".VolumeIcon.icns"];
 
 /// What the hybrid ISO grows by for the backup GPT (a header and a
 /// 128-entry table: 33 sectors), past the ISO 9660 volume.
@@ -2758,7 +2766,10 @@ mod tests {
             dom0::LOADER_IA32_EFI,
             dom0::JOS_HV_EFI,
             dom0::PMBR,
-        ] {
+        ]
+        .into_iter()
+        .chain(dom0::MAC_FILES.map(|(src, _)| src))
+        {
             s.put(&format!("work/rootfs{f}"), b"x");
         }
         s.put("work/rootfs/boot/cdboot", b"x");
@@ -2780,6 +2791,14 @@ mod tests {
             assert!(rootfs.join(f).is_file(), "{f}");
         }
         assert!(!rootfs.join("EFI/EFI").exists());
+        // The Mac Startup Manager's entry is on the ESP only.
+        let esp = s.0.join("work/efiboot");
+        assert!(esp.join(dom0::ESP_MAC_BOOT).is_file());
+        for (_, dst) in dom0::MAC_FILES {
+            assert!(esp.join(dst).is_file(), "{dst}");
+            assert!(!rootfs.join(dst).exists(), "{dst}");
+        }
+        assert!(!rootfs.join("System").exists());
         let calls = m.calls();
         let cd = calls.iter().position(|c| c.contains("cd9660")).unwrap();
         assert!(calls[cd].contains("cdboot"));

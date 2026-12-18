@@ -827,10 +827,14 @@ impl<'a> Installer<'a> {
         let has_hv = self
             .target_path(dom0::JOS_HV_EFI.trim_start_matches('/'))
             .is_file();
+        // The Intel Mac Startup Manager's name and icon (see docs/mac.md).
+        let has_mac = dom0::MAC_FILES
+            .iter()
+            .all(|(src, _)| self.target_path(src.trim_start_matches('/')).is_file());
         let files = if shared {
-            dom0::esp_files_shared(has_jos_boot, has_hv)
+            dom0::esp_files_shared(has_jos_boot, has_hv, has_mac && self.mac_entry_free())
         } else {
-            dom0::esp_files(has_jos_boot, has_ia32, has_hv)
+            dom0::esp_files(has_jos_boot, has_ia32, has_hv, has_mac)
         };
         let result = (|| {
             for (src, dst) in files {
@@ -845,6 +849,19 @@ impl<'a> Installer<'a> {
         result?;
         self.boot_entry();
         Ok(())
+    }
+
+    /// Whether the mounted shared ESP can carry JuanitOS's Mac Startup
+    /// Manager entry. Apple's boot policy prefers [`dom0::ESP_MAC_BOOT`]
+    /// over the removable default, so with another system's
+    /// `EFI/BOOT/BOOTX64.EFI` (a Windows or Linux installed for UEFI) the
+    /// entry would take that system's place, and an existing CoreServices
+    /// boot file is only replaced when an earlier JuanitOS put it there.
+    /// macOS's own ESP has neither.
+    fn mac_entry_free(&self) -> bool {
+        let esp = self.target_path("boot/efi");
+        !esp.join(dom0::ESP_DEFAULT).exists()
+            && (!esp.join(dom0::ESP_MAC_BOOT).exists() || esp.join(dom0::ESP_SHARED).exists())
     }
 
     /// Register a firmware boot entry for the new system; harmless if the
@@ -1287,6 +1304,52 @@ mod tests {
             CmdOutput::ok("BootOrder  : 0001, 0003\n"),
         );
         assert_eq!(orders(same), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn macs_list_juanitos_unless_another_system_owns_the_entry() {
+        let dir = scratch("mac");
+        let p = alongside(real_plan(&dir));
+        let put = |rel: &str, content: &[u8]| {
+            let path = dir.join("target").join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        };
+        put("boot/jos-boot.efi", b"jos-boot");
+        let esp = dir.join("target/boot/efi");
+        let mac_boot = esp.join(dom0::ESP_MAC_BOOT);
+        let install = || {
+            Installer::new(&MockRunner::new(), false, &p)
+                .install_bootloader()
+                .unwrap();
+        };
+        // Without the artwork in the root there is no Mac entry.
+        install();
+        assert!(!mac_boot.exists());
+        for (src, _) in dom0::MAC_FILES {
+            put(src.trim_start_matches('/'), src.as_bytes());
+        }
+        // macOS's ESP: neither a removable default nor a CoreServices file.
+        install();
+        assert_eq!(std::fs::read(&mac_boot).unwrap(), b"jos-boot");
+        for (src, dst) in dom0::MAC_FILES {
+            assert_eq!(std::fs::read(esp.join(dst)).unwrap(), src.as_bytes());
+        }
+        // Reinstalled: the entry is JuanitOS's own and gets updated.
+        put("boot/jos-boot.efi", b"jos-boot 2");
+        install();
+        assert_eq!(std::fs::read(&mac_boot).unwrap(), b"jos-boot 2");
+        // Someone else's CoreServices boot file stays.
+        std::fs::remove_file(esp.join(dom0::ESP_SHARED)).unwrap();
+        put("boot/efi/System/Library/CoreServices/boot.efi", b"darwin");
+        install();
+        assert_eq!(std::fs::read(&mac_boot).unwrap(), b"darwin");
+        // So does a UEFI Windows or Linux the picker would lose.
+        std::fs::remove_file(&mac_boot).unwrap();
+        put("boot/efi/EFI/BOOT/BOOTX64.EFI", b"windows");
+        install();
+        assert!(!mac_boot.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

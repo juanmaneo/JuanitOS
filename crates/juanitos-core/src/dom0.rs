@@ -262,20 +262,58 @@ pub const ESP_IA32: &str = "EFI/BOOT/BOOTIA32.EFI";
 pub const PMBR: &str = "/boot/pmbr";
 pub const GPTZFSBOOT: &str = "/boot/gptzfsboot";
 
+/// The boot file an Intel Mac's Startup Manager (the Option-key picker)
+/// looks for first on a volume nobody blessed, before `EFI/BOOT/BOOTX64.EFI`
+/// (Apple's boot policy, as OpenCore's `OcAppleBootPolicyLib` replicates
+/// it). It gets the same file as [`ESP_DEFAULT`]; see `docs/mac.md`.
+pub const ESP_MAC_BOOT: &str = "System/Library/CoreServices/boot.efi";
+
+/// How the Startup Manager shows a volume: `(source in the root, where it
+/// goes on the ESP)`. The volume icon sits at the root, the label images
+/// (Apple's paletted `.disk_label` format), the label text and the
+/// version next to the boot file. `jos-release` renders the sources.
+pub const MAC_FILES: [(&str, &str); 5] = [
+    ("/boot/mac/VolumeIcon.icns", ".VolumeIcon.icns"),
+    (
+        "/boot/mac/disk_label",
+        "System/Library/CoreServices/.disk_label",
+    ),
+    (
+        "/boot/mac/disk_label_2x",
+        "System/Library/CoreServices/.disk_label_2x",
+    ),
+    (
+        "/boot/mac/disk_label.contentDetails",
+        "System/Library/CoreServices/.disk_label.contentDetails",
+    ),
+    (
+        "/boot/mac/SystemVersion.plist",
+        "System/Library/CoreServices/SystemVersion.plist",
+    ),
+];
+
 /// Files to place on an EFI system partition: `(source in the root,
 /// destination relative to the ESP)`. With the pre-loader available it
 /// becomes the default boot file and FreeBSD's loader moves to its own
 /// directory; without it the loader is the default, as plain FreeBSD does.
+/// With `has_mac` (the root has [`MAC_FILES`]) the default boot file is
+/// also the Mac Startup Manager's, with its name and icon.
 pub fn esp_files(
     has_jos_boot: bool,
     has_ia32: bool,
     has_hv: bool,
+    has_mac: bool,
 ) -> Vec<(&'static str, &'static str)> {
     let mut files = vec![(LOADER_EFI, ESP_LOADER)];
-    if has_jos_boot {
-        files.push((JOS_BOOT_EFI, ESP_DEFAULT));
+    let boot = if has_jos_boot {
+        JOS_BOOT_EFI
     } else {
-        files.push((LOADER_EFI, ESP_DEFAULT));
+        LOADER_EFI
+    };
+    files.push((boot, ESP_DEFAULT));
+    if has_mac {
+        files.push((boot, ESP_MAC_BOOT));
+        files.extend(MAC_FILES);
     }
     // jos-boot is x86_64-only: 32-bit firmware gets FreeBSD's loader.
     if has_ia32 {
@@ -295,9 +333,14 @@ pub const ESP_SHARED: &str = "EFI/JUANITOS/BOOTX64.EFI";
 
 /// [`esp_files`] for a shared ESP: the default boot file in
 /// [`ESP_SHARED`], and no 32-bit loader (firmware that old has no other
-/// system to share with).
-pub fn esp_files_shared(has_jos_boot: bool, has_hv: bool) -> Vec<(&'static str, &'static str)> {
-    esp_files(has_jos_boot, false, has_hv)
+/// system to share with). `has_mac` should only be set when the ESP has
+/// no other system's Mac boot file (see `jos-install`).
+pub fn esp_files_shared(
+    has_jos_boot: bool,
+    has_hv: bool,
+    has_mac: bool,
+) -> Vec<(&'static str, &'static str)> {
+    esp_files(has_jos_boot, false, has_hv, has_mac)
         .into_iter()
         .map(|(src, dst)| (src, if dst == ESP_DEFAULT { ESP_SHARED } else { dst }))
         .collect()
@@ -861,19 +904,20 @@ mod tests {
 
     #[test]
     fn esp_layout_prefers_the_preloader() {
-        let with = esp_files(true, true, true);
+        let with = esp_files(true, true, true, false);
         assert!(with.contains(&("/boot/loader.efi", "EFI/FREEBSD/LOADER.EFI")));
         assert!(with.contains(&("/boot/jos-boot.efi", "EFI/BOOT/BOOTX64.EFI")));
         assert!(with.contains(&("/boot/loader_ia32.efi", "EFI/BOOT/BOOTIA32.EFI")));
         assert!(with.contains(&("/boot/jos-hv.efi", "EFI/JUANITOS/JOS-HV.EFI")));
-        let without = esp_files(false, false, false);
+        assert_eq!(with.len(), 4);
+        let without = esp_files(false, false, false, false);
         assert!(without.contains(&("/boot/loader.efi", "EFI/BOOT/BOOTX64.EFI")));
         assert!(!without.iter().any(|(src, _)| *src == JOS_BOOT_EFI));
         assert!(!without.iter().any(|(src, _)| *src == JOS_HV_EFI));
         assert_eq!(without.len(), 2);
         // Shared with other systems: nothing under EFI/BOOT.
         assert_eq!(
-            esp_files_shared(true, true),
+            esp_files_shared(true, true, false),
             [
                 (LOADER_EFI, ESP_LOADER),
                 (JOS_BOOT_EFI, "EFI/JUANITOS/BOOTX64.EFI"),
@@ -881,9 +925,36 @@ mod tests {
             ]
         );
         assert_eq!(
-            esp_files_shared(false, false),
+            esp_files_shared(false, false, false),
             [(LOADER_EFI, ESP_LOADER), (LOADER_EFI, ESP_SHARED)]
         );
+    }
+
+    #[test]
+    fn macs_boot_the_default_file_under_its_name_and_icon() {
+        let mac = esp_files(true, false, false, true);
+        assert_eq!(
+            mac[..3],
+            [
+                (LOADER_EFI, ESP_LOADER),
+                (JOS_BOOT_EFI, ESP_DEFAULT),
+                (JOS_BOOT_EFI, "System/Library/CoreServices/boot.efi"),
+            ]
+        );
+        assert_eq!(mac[3..], MAC_FILES);
+        assert!(esp_files(false, false, false, true).contains(&(LOADER_EFI, ESP_MAC_BOOT)));
+        // The label files sit next to the boot file, the icon at the root.
+        let core = ESP_MAC_BOOT.trim_end_matches("boot.efi");
+        assert!(MAC_FILES[1..].iter().all(|(src, dst)| {
+            src.starts_with("/boot/mac/")
+                && dst.starts_with(core)
+                && !dst[core.len()..].contains('/')
+        }));
+        assert_eq!(MAC_FILES[0].1, ".VolumeIcon.icns");
+        // A shared ESP keeps its removable default, not the Mac entry.
+        let shared = esp_files_shared(true, false, true);
+        assert!(shared.contains(&(JOS_BOOT_EFI, ESP_MAC_BOOT)));
+        assert!(!shared.iter().any(|(_, dst)| *dst == ESP_DEFAULT));
     }
 
     #[test]

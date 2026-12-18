@@ -34,9 +34,10 @@ pub const ESP_MOUNT: &str = "/boot/efi";
 pub const ESP_KEYS: &str = "EFI/JUANITOS/keys";
 /// The boot files JuanitOS puts on an ESP (its own, or one shared with
 /// other systems), under the ESP's root.
-pub const ESP_IMAGES: [&str; 4] = [
+pub const ESP_IMAGES: [&str; 5] = [
     dom0::ESP_DEFAULT,
     dom0::ESP_SHARED,
+    dom0::ESP_MAC_BOOT,
     dom0::ESP_LOADER,
     dom0::ESP_HV,
 ];
