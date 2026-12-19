@@ -22,6 +22,9 @@ use anyhow::{bail, Context};
 pub const DIR: &str = "crates/jos-hv/fuzz";
 /// The nightly cargo-fuzz builds with (pinned so runs are reproducible).
 pub const TOOLCHAIN: &str = "nightly-2026-11-30";
+/// Use the dynamically linked CI host target; ASan is incompatible with musl's
+/// statically linked libc, and cargo-fuzz must not select musl implicitly.
+const FUZZ_TARGET: &str = "x86_64-unknown-linux-gnu";
 /// Seconds per target of `cargo xtask fuzz` without `--time`.
 const DEFAULT_SECS: u64 = 60;
 /// `cargo xtask ci`'s smoke run: this many inputs per target from a fixed
@@ -95,6 +98,22 @@ pub fn libfuzzer_args(budget: Budget) -> Vec<String> {
     args
 }
 
+fn fuzz_command_args(target: &str, budget: Budget) -> Vec<String> {
+    let mut args = vec![
+        format!("+{TOOLCHAIN}"),
+        "fuzz".into(),
+        "run".into(),
+        "--target".into(),
+        FUZZ_TARGET.into(),
+        "-s".into(),
+        "address".into(),
+        target.into(),
+        "--".into(),
+    ];
+    args.extend(libfuzzer_args(budget));
+    args
+}
+
 /// Is the pinned nightly installed? Install it (minimal profile) if not.
 fn ensure_toolchain() -> anyhow::Result<()> {
     let installed = Command::new("rustup")
@@ -128,18 +147,8 @@ pub fn run(root: &Path, options: &Options) -> anyhow::Result<()> {
         Some(t) => bail!("no fuzz target {t:?}; there are: {}", all.join(", ")),
         None => all,
     };
-    let toolchain = format!("+{TOOLCHAIN}");
     for target in &chosen {
-        let mut args = vec![
-            toolchain.clone(),
-            "fuzz".into(),
-            "run".into(),
-            "-s".into(),
-            "address".into(),
-            target.clone(),
-            "--".into(),
-        ];
-        args.extend(libfuzzer_args(options.budget));
+        let args = fuzz_command_args(target, options.budget);
         println!("\n$ (cd {DIR}) cargo {}", args.join(" "));
         // The rustup proxy, not $CARGO: only the proxy reads `+toolchain`.
         let st = Command::new("cargo")
@@ -153,7 +162,8 @@ pub fn run(root: &Path, options: &Options) -> anyhow::Result<()> {
         if !st.success() {
             bail!(
                 "fuzz target {target} failed ({st}); the input is in {DIR}/artifacts/{target}/ \
-                 (replay it with `cargo {toolchain} fuzz run -s address {target} <file>`)"
+                 (replay it with `cargo +{TOOLCHAIN} fuzz run --target {FUZZ_TARGET} \
+                 -s address {target} <file>`)"
             );
         }
     }
@@ -208,6 +218,27 @@ mod tests {
         assert_eq!(
             libfuzzer_args(Budget::Smoke),
             ["-runs=20000", "-seed=1", "-timeout=10"]
+        );
+    }
+
+    #[test]
+    fn fuzz_build_uses_the_dynamic_ci_host_target() {
+        assert_eq!(
+            fuzz_command_args("decode", Budget::Smoke),
+            [
+                "+nightly-2026-11-30",
+                "fuzz",
+                "run",
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "-s",
+                "address",
+                "decode",
+                "--",
+                "-runs=20000",
+                "-seed=1",
+                "-timeout=10",
+            ]
         );
     }
 
