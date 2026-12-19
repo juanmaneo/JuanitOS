@@ -73,12 +73,41 @@ fn word(bytes: &[u8]) -> u32 {
 }
 
 /// The guest's view of `leaf`/`subleaf`, given what the host CPU returns
-/// and whether the guest has set CR4.OSXSAVE.
+/// and whether the guest has set CR4.OSXSAVE. The compatibility form
+/// describes a single-processor guest with APIC ID zero.
 pub fn guest_view(leaf: u32, subleaf: u32, host: Regs, osxsave: bool) -> Regs {
+    guest_view_smp(leaf, subleaf, host, osxsave, 0, 1)
+}
+
+/// The guest's CPUID view for one processor in an SMP guest.
+///
+/// `apic_id` is the local APIC ID reported by the virtual platform, and
+/// `cpus` is the number of logical processors in the guest. The virtual
+/// topology is deliberately one thread per core in one package.
+pub fn guest_view_smp(
+    leaf: u32,
+    subleaf: u32,
+    host: Regs,
+    osxsave: bool,
+    apic_id: u32,
+    cpus: usize,
+) -> Regs {
+    let cpus = cpus.clamp(1, 255) as u32;
+    let shift = u32::BITS - (cpus - 1).leading_zeros();
+    let topology = |level: u32, shift: u32, count: u32, kind: u32| Regs {
+        eax: shift,
+        ebx: count,
+        ecx: (kind << 8) | level,
+        edx: apic_id,
+    };
     match leaf {
+        0 => Regs {
+            eax: host.eax.max(0x1f),
+            ..host
+        },
         1 => Regs {
-            // One logical processor per package, APIC id 0.
-            ebx: (host.ebx & 0x0000_ffff) | (1 << 16),
+            // A package contains every logical processor; one thread per core.
+            ebx: (host.ebx & 0x0000_ffff) | (cpus << 16) | ((apic_id & 0xff) << 24),
             ecx: (host.ecx & !LEAF1_ECX_HIDE)
                 | LEAF1_ECX_HYPERVISOR
                 | LEAF1_ECX_TSC_DEADLINE
@@ -94,9 +123,12 @@ pub fn guest_view(leaf: u32, subleaf: u32, host: Regs, osxsave: bool) -> Regs {
             eax: LEAF6_EAX_ARAT,
             ..Regs::default()
         },
-        // Architectural performance monitoring; extended topology (one
-        // processor needs none).
-        0xa | 0xb | 0x1f => Regs::default(),
+        0xa => Regs::default(),
+        0xb | 0x1f => match subleaf {
+            0 => topology(0, 0, 1, 1),
+            1 => topology(1, shift, cpus, 2),
+            _ => Regs::default(),
+        },
         7 if subleaf == 0 => Regs {
             ebx: host.ebx & !LEAF7_EBX_HIDE,
             ecx: host.ecx & !LEAF7_ECX_HIDE,
@@ -127,8 +159,8 @@ pub fn guest_view(leaf: u32, subleaf: u32, host: Regs, osxsave: bool) -> Regs {
         },
         0x8000_0008 => Regs {
             ebx: host.ebx & !EXT8_EBX_HIDE,
-            // One core.
-            ecx: 0,
+            // One core per logical processor; advertise the APIC ID width.
+            ecx: (cpus - 1) | (shift << 12),
             ..host
         },
         // SVM features; encrypted memory.
@@ -172,6 +204,31 @@ mod tests {
         assert_eq!(g.edx, 1 << 9, "an APIC whatever the host has");
         let g = guest_view(1, 0, all(), true);
         assert_ne!(g.ecx & (1 << 27), 0);
+    }
+
+    #[test]
+    fn smp_topology_identifies_each_processor_and_package_size() {
+        let two = guest_view_smp(1, 0, all(), false, 1, 4);
+        assert_eq!(two.ebx >> 16 & 0xff, 4);
+        assert_eq!(two.ebx >> 24, 1);
+        let core = guest_view_smp(0xb, 1, all(), false, 3, 4);
+        assert_eq!(core.eax, 2);
+        assert_eq!(core.ebx, 4);
+        assert_eq!(core.ecx >> 8, 2);
+        assert_eq!(core.edx, 3);
+        let thread = guest_view_smp(0x1f, 0, all(), false, 2, 4);
+        assert_eq!(thread.eax, 0);
+        assert_eq!(thread.ebx, 1);
+        assert_eq!(thread.ecx >> 8, 1);
+        assert_eq!(guest_view_smp(0xb, 2, all(), false, 0, 4), Regs::default());
+        let ext = guest_view_smp(0x8000_0008, 0, all(), false, 0, 4);
+        assert_eq!(ext.ecx & 0xff, 3);
+        assert_eq!(ext.ecx >> 12 & 0xf, 2);
+    }
+
+    #[test]
+    fn topology_leaf_is_advertised_when_host_omits_it() {
+        assert_eq!(guest_view_smp(0, 0, Regs::default(), false, 0, 2).eax, 0x1f);
     }
 
     #[test]
@@ -238,8 +295,11 @@ mod tests {
 
     #[test]
     fn zeroed_leaves() {
-        for leaf in [0xa, 0xb, 0x1f, 0x8000_000a, 0x8000_001f] {
+        for leaf in [0xa, 0x8000_000a, 0x8000_001f] {
             assert_eq!(guest_view(leaf, 0, all(), false), Regs::default());
+        }
+        for leaf in [0xb, 0x1f] {
+            assert_eq!(guest_view(leaf, 2, all(), false), Regs::default());
         }
         assert_eq!(guest_view(6, 0, all(), false).eax, 1 << 2, "ARAT only");
         assert_eq!(guest_view(0, 0, all(), false), all());

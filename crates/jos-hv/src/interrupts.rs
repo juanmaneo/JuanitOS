@@ -1,31 +1,16 @@
 // SPDX-License-Identifier: BSD-3-Clause
-//! The guest's interrupt wiring: device interrupt lines, the 8259 pair,
-//! the I/O APIC and the local APIC, connected the way a PC chipset
-//! connects them.
+//! The guest's interrupt wiring: the 8259 pair, the I/O APIC and one
+//! local APIC per virtual processor, connected like a PC chipset.
 //!
-//! Devices only raise and lower numbered lines, with
-//! [`Interrupts::set_irq`] (a level) or [`Interrupts::pulse_irq`] (an
-//! edge):
-//!
-//! | line  | 8259 input | I/O APIC pin | usual device             |
-//! |-------|------------|--------------|--------------------------|
-//! | 0     | IRQ 0      | 2            | PIT (the MADT overrides) |
-//! | 1-15  | IRQ n      | n            | ISA: COM1 4, RTC 8, ...  |
-//! | 16-23 | -          | n            | PCI-style, level         |
-//!
-//! Whoever the OS listens to (it masks the other) hears the interrupt.
-//! The 8259's output reaches the processor through the local APIC's
-//! LINT0 in ExtINT mode (the power-on virtual wire), through I/O APIC
-//! pin 0 in ExtINT mode, or straight when the local APIC is disabled in
-//! its base MSR. Everything else arrives as a fixed interrupt in the
-//! local APIC, which picks the vector to inject by priority.
-//!
-//! One local APIC for the VM's one virtual CPU, APIC ID 0. Messages are
-//! routed by destination ([`crate::lapic::Lapic::matches`]), so more
-//! virtual CPUs only need more APICs here.
+//! Device IRQ lines are routed by the I/O APIC to matching local APICs.
+//! Inter-processor interrupts are decoded by each sender's local APIC and
+//! delivered to the addressed APICs or reported as CPU events for the
+//! vCPU layer to perform INIT, SIPI and NMI transitions.
+
+use alloc::vec::Vec;
 
 use crate::ioapic::{self, IoApic};
-use crate::lapic::{self, Lapic, Message};
+use crate::lapic::{self, Delivery, Lapic, Message};
 use crate::msr::{self, Answer};
 use crate::pic::Pic;
 
@@ -39,11 +24,27 @@ pub const PIT_PIN: u8 = 2;
 
 const PAGE_MASK: u64 = !0xfff;
 
+/// An action the vCPU layer must apply to the addressed processor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpuEvent {
+    Init,
+    Startup(u8),
+    Nmi,
+}
+
+/// A routed local-APIC event, identified by vCPU index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Notification {
+    pub cpu: usize,
+    pub event: CpuEvent,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Interrupts {
     pic: Pic,
     ioapic: IoApic,
-    lapic: Lapic,
+    lapics: Vec<Lapic>,
+    notifications: Vec<Notification>,
 }
 
 /// The I/O APIC pin of line `line`.
@@ -56,14 +57,37 @@ pub fn pin(line: u8) -> u8 {
 }
 
 impl Interrupts {
-    /// The controllers at power-on, the local APIC's timer on a TSC of
-    /// `tsc_hz`.
+    /// The controllers at power-on for a one-vCPU VM.
     pub fn new(tsc_hz: u64) -> Self {
+        Self::new_smp(1, tsc_hz)
+    }
+
+    /// The controllers at power-on for `cpus` virtual processors, each
+    /// with an independent local APIC and timer.
+    pub fn new_smp(cpus: usize, tsc_hz: u64) -> Self {
+        let count = cpus.clamp(1, 255);
         Interrupts {
             pic: Pic::new(),
             ioapic: IoApic::new(IOAPIC_ID),
-            lapic: Lapic::new(0, tsc_hz),
+            lapics: (0..count).map(|id| Lapic::new(id as u8, tsc_hz)).collect(),
+            notifications: Vec::new(),
         }
+    }
+
+    /// The number of local APICs in this VM.
+    pub fn cpu_count(&self) -> usize {
+        self.lapics.len()
+    }
+
+    /// Local APIC ID of vCPU `cpu`.
+    pub fn apic_id(&self, cpu: usize) -> Option<u8> {
+        self.lapics.get(cpu).map(Lapic::id)
+    }
+
+    /// Events that the vCPU layer must process after releasing the
+    /// platform lock (in particular, INIT and NMI state changes).
+    pub fn take_notifications(&mut self) -> Vec<Notification> {
+        core::mem::take(&mut self.notifications)
     }
 
     /// Drive line `line` to `level` (asserted or not). An edge-triggered
@@ -72,8 +96,8 @@ impl Interrupts {
         if line < ISA_IRQS {
             self.pic.set_irq(line, level);
         }
-        if let Some(m) = self.ioapic.set_line(pin(line), level) {
-            self.deliver(&m);
+        if let Some(message) = self.ioapic.set_line(pin(line), level) {
+            self.deliver(&message);
         }
     }
 
@@ -84,40 +108,90 @@ impl Interrupts {
     }
 
     fn deliver(&mut self, message: &Message) {
-        if self.lapic.matches(message.destination) {
-            self.lapic.receive(message);
+        let targets: Vec<usize> = self
+            .lapics
+            .iter()
+            .enumerate()
+            .filter(|(_, lapic)| lapic.matches(message.destination))
+            .map(|(cpu, _)| cpu)
+            .collect();
+        match message.delivery {
+            Delivery::Fixed => {
+                for lapic in &mut self.lapics {
+                    if lapic.matches(message.destination) {
+                        lapic.receive(message);
+                    }
+                }
+            }
+            Delivery::LowestPriority => {
+                let target = targets
+                    .into_iter()
+                    .filter_map(|cpu| self.lapics.get(cpu).map(|lapic| (cpu, lapic.priority())))
+                    .min_by_key(|(cpu, priority)| (*priority, *cpu))
+                    .map(|(cpu, _)| cpu);
+                for (cpu, lapic) in self.lapics.iter_mut().enumerate() {
+                    if target == Some(cpu) {
+                        lapic.receive(message);
+                    }
+                }
+            }
+            Delivery::Nmi => self.notify(targets, CpuEvent::Nmi),
+            Delivery::Init if message.level_assert => self.notify(targets, CpuEvent::Init),
+            Delivery::StartUp => self.notify(targets, CpuEvent::Startup(message.vector)),
+            Delivery::Init | Delivery::Smi | Delivery::ExtInt | Delivery::Reserved => {}
         }
+    }
+
+    fn notify(&mut self, targets: Vec<usize>, event: CpuEvent) {
+        self.notifications
+            .extend(targets.into_iter().map(|cpu| Notification { cpu, event }));
     }
 
     fn lapic_effect(&mut self, effect: lapic::Effect) {
         match effect {
             lapic::Effect::None => {}
             lapic::Effect::Eoi(vector) => {
-                for m in self.ioapic.eoi(vector) {
-                    self.deliver(&m);
+                for message in self.ioapic.eoi(vector) {
+                    self.deliver(&message);
                 }
             }
-            lapic::Effect::Send(m) => self.deliver(&m),
+            lapic::Effect::Send(message) => self.deliver(&message),
         }
     }
 
-    /// Does the 8259 have the processor's ear, and something to say?
+    /// Does the 8259 have the bootstrap processor's ear, and something to say?
     fn extint(&self) -> bool {
         self.pic.pending()
-            && (!self.lapic.enabled() || self.lapic.lint0_extint() || self.ioapic.extint(0))
+            && self.lapics.first().is_some_and(|lapic| {
+                !lapic.enabled() || lapic.lint0_extint() || self.ioapic.extint(0)
+            })
     }
 
-    /// Is an interrupt waiting for the processor?
+    /// Is an interrupt waiting for vCPU zero?
     pub fn pending(&self) -> bool {
-        self.extint() || self.lapic.pending().is_some()
+        self.pending_for(0)
     }
 
-    /// The processor takes an interrupt: its vector.
+    /// Is an interrupt waiting for vCPU `cpu`?
+    pub fn pending_for(&self, cpu: usize) -> bool {
+        (cpu == 0 && self.extint())
+            || self
+                .lapics
+                .get(cpu)
+                .is_some_and(|lapic| lapic.pending().is_some())
+    }
+
+    /// The vector vCPU zero takes now.
     pub fn acknowledge(&mut self) -> Option<u8> {
-        if self.extint() {
+        self.acknowledge_for(0)
+    }
+
+    /// The vector vCPU `cpu` takes now.
+    pub fn acknowledge_for(&mut self, cpu: usize) -> Option<u8> {
+        if cpu == 0 && self.extint() {
             self.pic.acknowledge()
         } else {
-            self.lapic.acknowledge()
+            self.lapics.get_mut(cpu).and_then(Lapic::acknowledge)
         }
     }
 
@@ -133,8 +207,19 @@ impl Interrupts {
 
     /// A load from device memory: the value, if an APIC is there.
     pub fn mmio_read(&mut self, gpa: u64, size: u8, tsc: u64) -> Option<u64> {
-        if self.lapic.page() == Some(gpa & PAGE_MASK) {
-            Some(self.lapic.mmio_read(gpa & !PAGE_MASK, size, tsc))
+        self.mmio_read_for(0, gpa, size, tsc)
+    }
+
+    /// A load from device memory by vCPU `cpu`.
+    pub fn mmio_read_for(&mut self, cpu: usize, gpa: u64, size: u8, tsc: u64) -> Option<u64> {
+        if self
+            .lapics
+            .get(cpu)
+            .is_some_and(|lapic| lapic.page() == Some(gpa & PAGE_MASK))
+        {
+            self.lapics
+                .get_mut(cpu)
+                .map(|lapic| lapic.mmio_read(gpa & !PAGE_MASK, size, tsc))
         } else if gpa & PAGE_MASK == ioapic::BASE {
             Some(self.ioapic.mmio_read(gpa & !PAGE_MASK, size))
         } else {
@@ -144,13 +229,23 @@ impl Interrupts {
 
     /// A store to device memory: `false` if no APIC is there.
     pub fn mmio_write(&mut self, gpa: u64, size: u8, value: u64, tsc: u64) -> bool {
-        if self.lapic.page() == Some(gpa & PAGE_MASK) {
-            let effect = self.lapic.mmio_write(gpa & !PAGE_MASK, size, value, tsc);
+        self.mmio_write_for(0, gpa, size, value, tsc)
+    }
+
+    /// A store to device memory by vCPU `cpu`.
+    pub fn mmio_write_for(&mut self, cpu: usize, gpa: u64, size: u8, value: u64, tsc: u64) -> bool {
+        let page = gpa & PAGE_MASK;
+        if let Some(lapic) = self
+            .lapics
+            .get_mut(cpu)
+            .filter(|lapic| lapic.page() == Some(page))
+        {
+            let effect = lapic.mmio_write(gpa & !PAGE_MASK, size, value, tsc);
             self.lapic_effect(effect);
             true
-        } else if gpa & PAGE_MASK == ioapic::BASE {
-            for m in self.ioapic.mmio_write(gpa & !PAGE_MASK, value) {
-                self.deliver(&m);
+        } else if page == ioapic::BASE {
+            for message in self.ioapic.mmio_write(gpa & !PAGE_MASK, value) {
+                self.deliver(&message);
             }
             true
         } else {
@@ -158,15 +253,22 @@ impl Interrupts {
         }
     }
 
-    /// The local APIC's MSRs: its base, the TSC deadline, and the x2APIC
-    /// range (which faults: x2APIC is not offered).
+    /// The local APIC's MSRs for vCPU zero.
     pub fn msr(&mut self, which: u32, write: Option<u64>, tsc: u64) -> Answer {
+        self.msr_for(0, which, write, tsc)
+    }
+
+    /// The local APIC's MSRs for vCPU `cpu`.
+    pub fn msr_for(&mut self, cpu: usize, which: u32, write: Option<u64>, tsc: u64) -> Answer {
+        let Some(lapic) = self.lapics.get_mut(cpu) else {
+            return Answer::NotMine;
+        };
         match (which, write) {
-            (msr::APIC_BASE, None) => Answer::Read(self.lapic.base_msr()),
-            (msr::APIC_BASE, Some(value)) if self.lapic.set_base_msr(value) => Answer::Written,
-            (msr::TSC_DEADLINE, None) => Answer::Read(self.lapic.tsc_deadline()),
+            (msr::APIC_BASE, None) => Answer::Read(lapic.base_msr()),
+            (msr::APIC_BASE, Some(value)) if lapic.set_base_msr(value) => Answer::Written,
+            (msr::TSC_DEADLINE, None) => Answer::Read(lapic.tsc_deadline()),
             (msr::TSC_DEADLINE, Some(value)) => {
-                self.lapic.set_tsc_deadline(value, tsc);
+                lapic.set_tsc_deadline(value, tsc);
                 Answer::Written
             }
             (msr::APIC_BASE, Some(_)) => Answer::Fault,
@@ -175,19 +277,28 @@ impl Interrupts {
         }
     }
 
-    /// Bring the local APIC's timer up to `tsc`.
+    /// Bring all local APIC timers up to `tsc`.
     pub fn update(&mut self, tsc: u64) {
-        self.lapic.update(tsc);
+        for lapic in &mut self.lapics {
+            lapic.update(tsc);
+        }
     }
 
-    /// The TSC value of the local APIC timer's next interrupt.
+    /// The TSC value of the earliest local APIC timer interrupt.
     pub fn next_event(&self) -> Option<u64> {
-        self.lapic.next_event()
+        self.lapics.iter().filter_map(Lapic::next_event).min()
+    }
+
+    /// The TSC value of vCPU `cpu`'s next local APIC timer interrupt.
+    pub fn next_event_for(&self, cpu: usize) -> Option<u64> {
+        self.lapics.get(cpu).and_then(Lapic::next_event)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+
     use super::*;
 
     const LAPIC: u64 = lapic::DEFAULT_BASE;
@@ -329,6 +440,86 @@ mod tests {
         assert_eq!(i.acknowledge(), Some(0xec));
         assert_eq!(i.next_event(), None);
         assert_eq!(i.mmio_read(LAPIC + 0x20, 4, 0), Some(0));
+    }
+
+    #[test]
+    fn invalid_cpu_indices_do_not_alias_the_boot_apic() {
+        let mut irqs = Interrupts::new_smp(0, 1_000_000_000);
+        assert_eq!(irqs.cpu_count(), 1);
+        assert_eq!(irqs.apic_id(1), None);
+        assert!(!irqs.pending_for(1));
+        assert_eq!(irqs.acknowledge_for(1), None);
+        assert_eq!(irqs.msr_for(1, msr::APIC_BASE, None, 0), Answer::NotMine);
+        assert_eq!(irqs.mmio_read_for(1, LAPIC + 0x20, 4, 0), None);
+        assert_eq!(irqs.next_event_for(1), None);
+        assert!(!irqs.mmio_write_for(1, LAPIC + 0x20, 4, 0, 0));
+        assert!(irqs.mmio_write_for(1, IOAPIC, 4, 1, 0));
+    }
+
+    #[test]
+    fn per_cpu_lapics_route_fixed_init_sipi_and_nmi_ipis() {
+        let mut irqs = Interrupts::new_smp(4, 1_000_000_000);
+        for cpu in 0..4 {
+            assert_eq!(irqs.apic_id(cpu), Some(cpu as u8));
+            assert!(irqs.mmio_write_for(cpu, LAPIC + 0xf0, 4, 0x1ff, 0));
+        }
+
+        irqs.mmio_write_for(0, LAPIC + 0x310, 4, 2 << 24, 0);
+        irqs.mmio_write_for(0, LAPIC + 0x300, 4, (1 << 14) | 0x50, 0);
+        assert!(!irqs.pending_for(0));
+        assert!(irqs.pending_for(2));
+        assert_eq!(irqs.acknowledge_for(2), Some(0x50));
+
+        irqs.mmio_write_for(0, LAPIC + 0x300, 4, (5 << 8) | (1 << 14) | (1 << 15), 0);
+        assert_eq!(
+            irqs.take_notifications(),
+            vec![Notification {
+                cpu: 2,
+                event: CpuEvent::Init
+            }]
+        );
+        irqs.mmio_write_for(0, LAPIC + 0x300, 4, (6 << 8) | 0x80, 0);
+        assert_eq!(
+            irqs.take_notifications(),
+            vec![Notification {
+                cpu: 2,
+                event: CpuEvent::Startup(0x80)
+            }]
+        );
+        irqs.mmio_write_for(0, LAPIC + 0x300, 4, (4 << 8) | 0x40, 0);
+        assert_eq!(
+            irqs.take_notifications(),
+            vec![Notification {
+                cpu: 2,
+                event: CpuEvent::Nmi
+            }]
+        );
+
+        irqs.mmio_write_for(1, LAPIC + 0x310, 4, 0, 0);
+        irqs.mmio_write_for(1, LAPIC + 0x300, 4, (5 << 8) | (1 << 15), 0);
+        assert!(
+            irqs.take_notifications().is_empty(),
+            "INIT deassert must not reset a CPU"
+        );
+    }
+
+    #[test]
+    fn lowest_priority_ipi_chooses_one_processor() {
+        let mut irqs = Interrupts::new_smp(3, 1_000_000_000);
+        for cpu in 0..3 {
+            irqs.mmio_write_for(cpu, LAPIC + 0xf0, 4, 0x1ff, 0);
+        }
+        irqs.mmio_write_for(0, LAPIC + 0x310, 4, 0xff00_0000, 0);
+        irqs.mmio_write_for(0, LAPIC + 0x300, 4, (1 << 8) | 0x60, 0);
+        let pending = (0..3).filter(|cpu| irqs.pending_for(*cpu)).count();
+        assert_eq!(pending, 1);
+        for cpu in 0..3 {
+            irqs.acknowledge_for(cpu);
+        }
+
+        irqs.mmio_write_for(0, LAPIC + 0x310, 4, 5 << 24, 0);
+        irqs.mmio_write_for(0, LAPIC + 0x300, 4, (1 << 8) | 0x61, 0);
+        assert!((0..3).all(|cpu| !irqs.pending_for(cpu)));
     }
 
     #[test]

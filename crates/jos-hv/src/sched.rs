@@ -54,7 +54,7 @@ pub const MAX_SLICE_MS: u64 = 1_000;
 /// The most VMs a configuration may ask for.
 pub const MAX_VMS: usize = 64;
 
-/// Where a VM is.
+/// Where a VM or vCPU is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Runnable,
@@ -62,6 +62,8 @@ pub enum State {
     Running(usize),
     /// Waiting for TSC value `.0`, its next device event.
     Blocked(u64),
+    /// Application processor waiting for its first INIT/SIPI startup.
+    Starting,
     Finished,
 }
 
@@ -168,22 +170,57 @@ impl Scheduler {
         }
     }
 
-    /// A new runnable VM of `weight` (clamped to 1..=[`MAX_WEIGHT`]), in
-    /// the queue of the processor with the fewest VMs. Returns its number
-    /// (VMs are numbered from 0 in the order they are added).
+    /// A new runnable VM or vCPU, in the queue with the fewest entries.
+    /// Returns its scheduler index.
     pub fn add(&mut self, weight: u32) -> usize {
+        self.add_in_state(weight, State::Runnable)
+    }
+
+    /// A new startup-blocked vCPU. Only an explicit INIT/SIPI transition
+    /// can make it runnable; it will not wake on a timer deadline.
+    pub fn add_blocked(&mut self, weight: u32) -> usize {
+        self.add_in_state(weight, State::Starting)
+    }
+
+    fn add_in_state(&mut self, weight: u32, state: State) -> usize {
         let home = self.least_loaded();
         let vtime = self.vclock(home);
         self.clock += 1;
         self.vms.push(Entry {
             weight: weight.clamp(1, MAX_WEIGHT),
             home,
-            state: State::Runnable,
+            state,
             vtime,
             queued: self.clock,
             stats: VmStats::default(),
         });
         self.vms.len() - 1
+    }
+
+    /// Make a startup-blocked vCPU runnable after its SIPI. Returns
+    /// whether its state changed.
+    pub fn wake_vcpu(&mut self, vcpu: usize) -> bool {
+        let Some(entry) = self.vms.get_mut(vcpu) else {
+            return false;
+        };
+        if entry.state != State::Starting {
+            return false;
+        }
+        entry.state = State::Runnable;
+        true
+    }
+
+    /// Stop a vCPU because its VM has shut down or reset. Returns whether
+    /// its state changed.
+    pub fn finish_vcpu(&mut self, vcpu: usize) -> bool {
+        let Some(entry) = self.vms.get_mut(vcpu) else {
+            return false;
+        };
+        if entry.state == State::Finished {
+            return false;
+        }
+        entry.state = State::Finished;
+        true
     }
 
     /// Processor `cpu` will not run VMs (it did not start): its queue is
@@ -230,16 +267,19 @@ impl Scheduler {
             .vtime
             .saturating_add(u64::try_from(scaled).unwrap_or(u64::MAX));
         e.queued = clock;
-        e.state = match how {
-            Yield::Preempted => State::Runnable,
-            Yield::Blocked(until) => {
-                e.stats.blocks += 1;
-                State::Blocked(until)
-            }
-            Yield::Finished => State::Finished,
-        };
+        let finished = e.state == State::Finished;
+        if !finished {
+            e.state = match how {
+                Yield::Preempted => State::Runnable,
+                Yield::Blocked(until) => {
+                    e.stats.blocks += 1;
+                    State::Blocked(until)
+                }
+                Yield::Finished => State::Finished,
+            };
+        }
         if let Some(c) = self.cpus.get_mut(cpu) {
-            c.last = (how == Yield::Preempted).then_some(vm);
+            c.last = (how == Yield::Preempted && !finished).then_some(vm);
         }
     }
 
@@ -842,6 +882,38 @@ mod tests {
             VmStats::default().summary(0),
             "0 ms on CPU in 0 slices, 0 waits, 0 preemptions, 0 migrations"
         );
+    }
+
+    #[test]
+    fn startup_blocked_vcpu_wakes_once_and_can_finish() {
+        let mut s = Scheduler::new(2, SLICE);
+        let ap = s.add_blocked(DEFAULT_WEIGHT);
+        assert_eq!(s.state(ap), Some(State::Starting));
+        assert!(!s.wake_vcpu(usize::MAX));
+        assert!(s.wake_vcpu(ap));
+        assert!(!s.wake_vcpu(ap));
+        assert_eq!(s.state(ap), Some(State::Runnable));
+        assert!(s.finish_vcpu(ap));
+        assert!(!s.finish_vcpu(ap));
+        assert!(!s.finish_vcpu(usize::MAX));
+        assert_eq!(s.state(ap), Some(State::Finished));
+    }
+
+    #[test]
+    fn a_concurrently_finished_vcpu_is_not_requeued_when_it_yields() {
+        let mut s = Scheduler::new(1, SLICE);
+        let vcpu = s.add(DEFAULT_WEIGHT);
+        assert_eq!(
+            s.pick(0, 0),
+            Pick::Run {
+                vm: vcpu,
+                until: u64::MAX
+            }
+        );
+        assert!(s.finish_vcpu(vcpu));
+        s.put(0, vcpu, 10, Yield::Preempted);
+        assert_eq!(s.state(vcpu), Some(State::Finished));
+        assert_eq!(s.pick(0, 10), Pick::Done);
     }
 
     #[test]

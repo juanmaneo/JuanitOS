@@ -30,9 +30,10 @@
 //! which drivers take for "nothing here".
 
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::guest_io::GuestConsole;
-use crate::interrupts::Interrupts;
+use crate::interrupts::{Interrupts, Notification};
 use crate::msr::Answer;
 use crate::pit::{Pit, PIT_HZ};
 use crate::pm::{Pm, PM_TIMER_HZ};
@@ -127,11 +128,18 @@ pub struct Platform {
 }
 
 impl Platform {
-    /// A PC whose clock reads `now` at TSC value `clock.start`.
+    /// A PC whose clock reads `now` at TSC value `clock.start`, with one
+    /// virtual processor.
     pub fn new(clock: Clock, now: DateTime) -> Self {
+        Self::new_smp(clock, now, 1)
+    }
+
+    /// A PC with `cpus` virtual processors sharing devices and the I/O
+    /// APIC, with one independent local APIC and timer per processor.
+    pub fn new_smp(clock: Clock, now: DateTime, cpus: usize) -> Self {
         Platform {
             clock,
-            irqs: Interrupts::new(clock.hz),
+            irqs: Interrupts::new_smp(cpus, clock.hz),
             pm: Pm::new(),
             pit: Pit::new(),
             rtc: Rtc::new(now),
@@ -269,14 +277,35 @@ impl Platform {
         self.sync();
     }
 
-    /// Does an interrupt controller want the CPU's attention?
-    pub fn interrupt_pending(&self) -> bool {
-        self.irqs.pending()
+    /// The number of virtual processors and local APICs.
+    pub fn cpu_count(&self) -> usize {
+        self.irqs.cpu_count()
     }
 
-    /// The vector of the interrupt the CPU takes now.
+    /// CPU events routed by an IPI. The caller should drain and dispatch
+    /// them after releasing the shared platform lock.
+    pub fn take_notifications(&mut self) -> Vec<Notification> {
+        self.irqs.take_notifications()
+    }
+
+    /// Does an interrupt controller want vCPU zero's attention?
+    pub fn interrupt_pending(&self) -> bool {
+        self.interrupt_pending_for(0)
+    }
+
+    /// Does an interrupt controller want vCPU `cpu`'s attention?
+    pub fn interrupt_pending_for(&self, cpu: usize) -> bool {
+        self.irqs.pending_for(cpu)
+    }
+
+    /// The vector vCPU zero takes now.
     pub fn acknowledge(&mut self) -> Option<u8> {
-        let vector = self.irqs.acknowledge();
+        self.acknowledge_for(0)
+    }
+
+    /// The vector vCPU `cpu` takes now.
+    pub fn acknowledge_for(&mut self, cpu: usize) -> Option<u8> {
+        let vector = self.irqs.acknowledge_for(cpu);
         self.sync();
         vector
     }
@@ -284,9 +313,17 @@ impl Platform {
     /// A load of `size` bytes from device memory at `gpa`, at TSC value
     /// `tsc`.
     pub fn mmio_read(&mut self, gpa: u64, size: u8, tsc: u64) -> u64 {
+        self.mmio_read_for(0, gpa, size, tsc)
+    }
+
+    /// A load from device memory by vCPU `cpu`.
+    pub fn mmio_read_for(&mut self, cpu: usize, gpa: u64, size: u8, tsc: u64) -> u64 {
         let value = match self.virtio.read(gpa, size) {
             Some(v) => v,
-            None => self.irqs.mmio_read(gpa, size, tsc).unwrap_or(u64::MAX),
+            None => self
+                .irqs
+                .mmio_read_for(cpu, gpa, size, tsc)
+                .unwrap_or(u64::MAX),
         };
         match size {
             1 => value & 0xff,
@@ -299,15 +336,25 @@ impl Platform {
     /// A store of `size` bytes of `value` to device memory at `gpa`, at
     /// TSC value `tsc`.
     pub fn mmio_write(&mut self, gpa: u64, size: u8, value: u64, tsc: u64) {
+        self.mmio_write_for(0, gpa, size, value, tsc);
+    }
+
+    /// A store to device memory by vCPU `cpu`.
+    pub fn mmio_write_for(&mut self, cpu: usize, gpa: u64, size: u8, value: u64, tsc: u64) {
         if !self.virtio.write(gpa, size, value) {
-            self.irqs.mmio_write(gpa, size, value, tsc);
+            self.irqs.mmio_write_for(cpu, gpa, size, value, tsc);
         }
     }
 
     /// `rdmsr` (`write` is `None`) or `wrmsr` of a device's MSR (the
     /// local APIC's) at TSC value `tsc`.
     pub fn msr(&mut self, msr: u32, write: Option<u64>, tsc: u64) -> Answer {
-        self.irqs.msr(msr, write, tsc)
+        self.msr_for(0, msr, write, tsc)
+    }
+
+    /// An APIC MSR access by vCPU `cpu`.
+    pub fn msr_for(&mut self, cpu: usize, msr: u32, write: Option<u64>, tsc: u64) -> Answer {
+        self.irqs.msr_for(cpu, msr, write, tsc)
     }
 
     /// Let the devices that work in guest memory do so (the virtio
@@ -336,6 +383,20 @@ impl Platform {
             .polled()
             .then(|| self.now.saturating_add(self.clock.hz / 1000));
         [pit, self.irqs.next_event(), poll]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// The next timer event relevant to vCPU `cpu`, including the shared
+    /// PIT and virtio polling deadlines.
+    pub fn next_event_for(&self, cpu: usize) -> Option<u64> {
+        let pit = self.pit.next_irq0().map(|ticks| self.clock.tsc_at(ticks));
+        let poll = self
+            .virtio
+            .polled()
+            .then(|| self.now.saturating_add(self.clock.hz / 1000));
+        [pit, self.irqs.next_event_for(cpu), poll]
             .into_iter()
             .flatten()
             .min()
@@ -525,6 +586,33 @@ mod tests {
     }
 
     #[test]
+    fn vcpus_have_independent_local_apics_and_timer_deadlines() {
+        let mut p = Platform::new_smp(CLOCK, DateTime::default(), 2);
+        assert_eq!(p.cpu_count(), 2);
+        assert_eq!(p.mmio_read_for(0, 0xfee0_0020, 4, 0), 0);
+        assert_eq!(p.mmio_read_for(1, 0xfee0_0020, 4, 0), 1 << 24);
+        assert_eq!(p.msr_for(1, 0x1b, None, 0), Answer::Read(0xfee0_0800));
+        assert_eq!(p.msr_for(2, 0x1b, None, 0), Answer::NotMine);
+        assert_eq!(p.next_event_for(1), None);
+
+        p.mmio_write_for(1, 0xfee0_00f0, 4, 0x1ff, 0);
+        p.mmio_write_for(1, 0xfee0_0320, 4, (2 << 17) | 0xec, 0);
+        assert_eq!(p.msr_for(1, 0x6e0, Some(5000), 0), Answer::Written);
+        assert_eq!(p.next_event_for(1), Some(5000));
+        assert_eq!(p.next_event_for(0), None);
+
+        p.mmio_write_for(0, 0xfee0_0310, 4, 1 << 24, 0);
+        p.mmio_write_for(0, 0xfee0_0300, 4, (6 << 8) | 0x80, 0);
+        assert_eq!(
+            p.take_notifications(),
+            [Notification {
+                cpu: 1,
+                event: crate::interrupts::CpuEvent::Startup(0x80),
+            }]
+        );
+    }
+
+    #[test]
     fn local_apic_timer_and_serial_through_the_io_apic() {
         let mut p = pc();
         // The 8259 masked; the local APIC on; COM1 on vector 0x34.
@@ -677,11 +765,12 @@ mod tests {
         p.attach(devices);
         p.update(5000);
         assert_eq!(p.next_event(), Some(5000 + 1_000_000));
+        assert_eq!(p.next_event_for(0), Some(5000 + 1_000_000));
         // The timer, when sooner, comes first.
         p.write(0x43, 1, 0x34, 5000);
         p.write(0x40, 1, 10, 5000);
         p.write(0x40, 1, 0, 5000);
-        let due = p.next_event().unwrap();
+        let due = p.next_event_for(0).unwrap();
         assert!(due < 5000 + 1_000_000);
     }
 }

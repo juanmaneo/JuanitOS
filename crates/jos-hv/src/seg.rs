@@ -138,6 +138,17 @@ impl StartState {
         }
     }
 
+    /// The real-mode state after an application processor accepts SIPI
+    /// with `vector`. The startup address is `vector * 4096` in CS.base,
+    /// with IP zero, as specified by the x86 INIT/SIPI sequence.
+    pub fn sipi(vector: u8) -> Self {
+        let mut state = Self::real_mode(0, 0);
+        let selector = u16::from(vector) << 8;
+        state.segments.cs = Segment::real_mode(selector, AR_CODE);
+        state.rip = 0;
+        state
+    }
+
     /// Flat 32-bit protected mode, paging off, interrupts off, with
     /// [`FLAT_GDT`] at `gdt` in guest memory (the caller puts it there).
     pub fn protected_flat(eip: u32, esp: u32, esi: u32, gdt: u64) -> Self {
@@ -216,6 +227,16 @@ mod tests {
         assert_eq!((s.rip, s.rsp, s.rsi), (0x7c00, 0x7000, 0));
         assert_eq!(s.cr0, 0x6000_0010);
         assert_eq!(s.gdtr.limit, 0xffff);
+    }
+
+    #[test]
+    fn sipi_start_uses_the_vector_as_cs_base() {
+        let state = StartState::sipi(0x7f);
+        assert_eq!(state.segments.cs.selector, 0x7f00);
+        assert_eq!(state.segments.cs.base, 0x7f000);
+        assert_eq!(state.rip, 0);
+        assert_eq!(state.cr0, 0x6000_0010);
+        assert_eq!(state.rsp, 0);
     }
 
     #[test]

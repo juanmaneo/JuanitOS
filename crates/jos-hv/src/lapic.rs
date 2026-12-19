@@ -139,6 +139,8 @@ pub struct Message {
     pub delivery: Delivery,
     /// Level-triggered: its end of interrupt goes back to the I/O APIC.
     pub level: bool,
+    /// The ICR level-assert bit, used by INIT delivery.
+    pub level_assert: bool,
     pub destination: Destination,
 }
 
@@ -311,6 +313,11 @@ impl Lapic {
 
     pub fn id(&self) -> u8 {
         self.id
+    }
+
+    /// The current processor priority used for lowest-priority routing.
+    pub fn priority(&self) -> u8 {
+        self.ppr()
     }
 
     /// Enabled in the base MSR: off, it neither answers nor delivers,
@@ -656,6 +663,7 @@ impl Lapic {
             vector,
             delivery,
             level: icr & (1 << 15) != 0,
+            level_assert: icr & (1 << 14) != 0,
             destination,
         })
     }
@@ -769,6 +777,7 @@ mod tests {
             vector,
             delivery: Delivery::Fixed,
             level: false,
+            level_assert: false,
             destination: Destination::Physical(0),
         }
     }
@@ -834,6 +843,7 @@ mod tests {
                 vector,
                 delivery,
                 level,
+                level_assert: false,
                 destination,
             })
         };
@@ -856,7 +866,13 @@ mod tests {
         // INIT and start-up: the vector field is the start-up page.
         assert_eq!(
             a.write(ICR_LOW, 0x0c_4500, 0),
-            message(0, Delivery::Init, false, Destination::AllBut(0))
+            Effect::Send(Message {
+                vector: 0,
+                delivery: Delivery::Init,
+                level: false,
+                level_assert: true,
+                destination: Destination::AllBut(0),
+            })
         );
         assert_eq!(
             a.write(ICR_LOW, 0x0c_0608, 0),

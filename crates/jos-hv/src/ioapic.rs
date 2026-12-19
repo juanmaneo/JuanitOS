@@ -87,6 +87,7 @@ impl IoApic {
             vector: e as u8,
             delivery: Delivery::from_bits((e >> 8) as u32),
             level: e & LEVEL != 0,
+            level_assert: true,
             destination: if e & LOGICAL != 0 {
                 Destination::Logical(dest)
             } else {
@@ -238,6 +239,7 @@ mod tests {
             vector,
             delivery: Delivery::Fixed,
             level,
+            level_assert: true,
             destination,
         }
     }
@@ -327,6 +329,7 @@ mod tests {
             vector: 0,
             delivery: Delivery::ExtInt,
             level: false,
+            level_assert: true,
             destination: Destination::Physical(0),
         };
         write(&mut io, 0x10, 0x700);
