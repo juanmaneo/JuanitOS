@@ -36,7 +36,8 @@
 //!   [`interrupts`] (devices raise numbered lines there), [`pm`] (ACPI
 //!   PM registers and timer) and [`guest_acpi`] (the RSDP, MADT, FADT and
 //!   DSDT the guest finds);
-//! - [`virtio`]: virtio devices on the MMIO transport (disk, console,
+//! - [`pci`]: PCI configuration mechanism #1, standard headers and BARs;
+//! - [`virtio`]: virtio devices on MMIO and PCI transports (disk, console,
 //!   network card), and [`switch`], the Ethernet switch between VMs;
 //! - [`shadow`]: shadow page tables, for CPUs without EPT or NPT;
 //! - [`guest_io`]: the guest's serial output, line by line;
@@ -73,6 +74,7 @@ pub mod layout;
 pub mod linux;
 pub mod mmio;
 pub mod msr;
+pub mod pci;
 pub mod pic;
 pub mod pit;
 pub mod platform;

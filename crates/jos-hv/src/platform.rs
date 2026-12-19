@@ -12,7 +12,7 @@
 //! | 0x3F8-0x3FF    | [`crate::uart`]: COM1                             |
 //! | 0xE9           | the Bochs/QEMU debug console (output only)        |
 //! | 0x4D0-0x4D1    | ELCR: every ISA interrupt edge-triggered          |
-//! | 0xCF8, 0xCFC   | PCI configuration: a bus with no device on it     |
+//! | 0xCF8, 0xCFC   | [`crate::pci`]: mechanism #1 and PCI functions    |
 //! | 0xCF9          | reset control                                     |
 //! | 0x600-0x60B    | [`crate::pm`]: ACPI PM1 registers and PM timer    |
 //!
@@ -23,11 +23,12 @@
 //!
 //! Every other port is an empty ISA bus: reads are all ones, writes
 //! vanish (port 0x80, the POST-code and delay port, among them). The
-//! same goes for the rest of physical memory above RAM, but for the
-//! [`crate::virtio`] devices from [`crate::virtio::MMIO_BASE`] on (their
-//! lines are I/O APIC pins 16 and up): elsewhere a probe (say, of a
-//! chipset register the kernel knows from real hardware) reads all ones,
-//! which drivers take for "nothing here".
+//! same goes for physical memory above RAM except APIC pages, assigned
+//! PCI BARs and the [`crate::virtio`] devices from
+//! [`crate::virtio::MMIO_BASE`] on (the latter use I/O APIC pins 16 and
+//! up): elsewhere a probe (say, of a chipset register the kernel knows
+//! from real hardware) reads all ones, which drivers take for "nothing
+//! here".
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -39,13 +40,13 @@ use crate::pit::{Pit, PIT_HZ};
 use crate::pm::{Pm, PM_TIMER_HZ};
 use crate::rtc::{DateTime, Rtc};
 use crate::uart::Uart;
+use crate::virtio::pci::Devices as PciDevices;
 use crate::virtio::{Devices, GuestRam};
 
 pub const COM1: u16 = 0x3f8;
 pub const DEBUGCON: u16 = 0xe9;
 const COM1_IRQ: u8 = 4;
-const PCI_ADDRESS: u16 = 0xcf8;
-const PCI_DATA: u16 = 0xcfc;
+
 const RESET_CONTROL: u16 = 0xcf9;
 const KBC_COMMAND: u16 = 0x64;
 const KBC_PULSE_RESET: u8 = 0xfe;
@@ -121,8 +122,8 @@ pub struct Platform {
     /// Port 0x61 bits 0-3: channel 2 gate, speaker data, parity and
     /// channel-check enables.
     port_b: u8,
-    pci_address: u32,
     virtio: Devices,
+    pci: PciDevices,
     /// The TSC at the last [`Platform::update`].
     now: u64,
 }
@@ -146,8 +147,8 @@ impl Platform {
             uart: Uart::new(),
             console: GuestConsole::new(),
             port_b: 0,
-            pci_address: 0,
             virtio: Devices::new(),
+            pci: PciDevices::new(),
             now: 0,
         }
     }
@@ -157,23 +158,31 @@ impl Platform {
         self.virtio = devices;
     }
 
+    /// Plug PCI functions in. Their configuration ports and assigned BARs
+    /// share the same bus and interrupt router as the legacy platform.
+    pub fn attach_pci(&mut self, devices: PciDevices) {
+        self.pci = devices;
+        self.sync();
+    }
+
     /// `in` of `size` bytes from `port` at TSC value `tsc`.
     pub fn read(&mut self, port: u16, size: u8, tsc: u64) -> u32 {
-        let value = match port {
-            PCI_ADDRESS if size == 4 => self.pci_address,
-            // No device answers: the bus floats high.
-            PCI_DATA..=0xcff => u32::MAX,
-            _ => {
-                let mut v = 0u32;
-                for i in 0..size.min(4) {
-                    let byte = self.read_byte(port.wrapping_add(u16::from(i)), tsc);
-                    v |= u32::from(byte) << (8 * i);
-                }
-                v
-            }
+        let value = if port == RESET_CONTROL && size == 1 {
+            Some(0xff)
+        } else {
+            self.pci.config_read(port, size).or_else(|| {
+                self.pci.io_read(port, size).or_else(|| {
+                    let mut v = 0u32;
+                    for i in 0..size.min(4) {
+                        let byte = self.read_byte(port.wrapping_add(u16::from(i)), tsc);
+                        v |= u32::from(byte) << (8 * i);
+                    }
+                    Some(v)
+                })
+            })
         };
         self.sync();
-        value & mask(size)
+        value.unwrap_or(u32::MAX) & mask(size)
     }
 
     fn read_byte(&mut self, port: u16, tsc: u64) -> u8 {
@@ -196,27 +205,24 @@ impl Platform {
 
     /// `out` of `size` bytes of `value` to `port` at TSC value `tsc`.
     pub fn write(&mut self, port: u16, size: u8, value: u32, tsc: u64) -> Effect {
-        let effect = match port {
-            PCI_ADDRESS if size == 4 => {
-                self.pci_address = value & 0x8fff_fffc;
-                Effect::None
-            }
-            PCI_DATA..=0xcff => Effect::None,
-            _ => {
-                let mut effect = Effect::None;
-                for (i, byte) in value
-                    .to_le_bytes()
-                    .into_iter()
-                    .take(usize::from(size))
-                    .enumerate()
-                {
-                    let e = self.write_byte(port.wrapping_add(i as u16), byte, tsc);
-                    if e != Effect::None {
-                        effect = e;
-                    }
+        let effect = if port == RESET_CONTROL && size == 1 {
+            self.write_byte(port, value as u8, tsc)
+        } else if self.pci.config_write(port, size, value) || self.pci.io_write(port, size, value) {
+            Effect::None
+        } else {
+            let mut effect = Effect::None;
+            for (i, byte) in value
+                .to_le_bytes()
+                .into_iter()
+                .take(usize::from(size))
+                .enumerate()
+            {
+                let e = self.write_byte(port.wrapping_add(i as u16), byte, tsc);
+                if e != Effect::None {
+                    effect = e;
                 }
-                effect
             }
+            effect
         };
         self.sync();
         effect
@@ -260,6 +266,7 @@ impl Platform {
 
     /// Interrupt lines that are levels follow their device.
     fn sync(&mut self) {
+        self.pci.update_interrupts(&mut self.irqs);
         self.irqs.set_irq(COM1_IRQ, self.uart.irq());
         for (irq, level) in self.virtio.irqs() {
             self.irqs.set_irq(irq, level);
@@ -318,13 +325,17 @@ impl Platform {
 
     /// A load from device memory by vCPU `cpu`.
     pub fn mmio_read_for(&mut self, cpu: usize, gpa: u64, size: u8, tsc: u64) -> u64 {
-        let value = match self.virtio.read(gpa, size) {
-            Some(v) => v,
-            None => self
-                .irqs
-                .mmio_read_for(cpu, gpa, size, tsc)
-                .unwrap_or(u64::MAX),
+        let value = match self.pci.mmio_read(gpa, size) {
+            Some(value) => value,
+            None => match self.virtio.read(gpa, size) {
+                Some(value) => value,
+                None => self
+                    .irqs
+                    .mmio_read_for(cpu, gpa, size, tsc)
+                    .unwrap_or(u64::MAX),
+            },
         };
+        self.sync();
         match size {
             1 => value & 0xff,
             2 => value & 0xffff,
@@ -341,9 +352,10 @@ impl Platform {
 
     /// A store to device memory by vCPU `cpu`.
     pub fn mmio_write_for(&mut self, cpu: usize, gpa: u64, size: u8, value: u64, tsc: u64) {
-        if !self.virtio.write(gpa, size, value) {
+        if !self.pci.mmio_write(gpa, size, value) && !self.virtio.write(gpa, size, value) {
             self.irqs.mmio_write_for(cpu, gpa, size, value, tsc);
         }
+        self.sync();
     }
 
     /// `rdmsr` (`write` is `None`) or `wrmsr` of a device's MSR (the
@@ -362,15 +374,20 @@ impl Platform {
     /// for. Call before every entry, and while the guest waits.
     pub fn service(&mut self, ram: &mut dyn GuestRam) {
         self.virtio.service(ram);
+        self.pci.service(ram, &mut self.irqs);
         self.sync();
     }
 
     /// A line from the guest's virtio console, or a device's complaint
     /// (`Err`), for the log.
     pub fn take_output(&mut self) -> Option<Result<String, String>> {
-        match self.virtio.take_line() {
+        match self.virtio.take_line().or_else(|| self.pci.take_line()) {
             Some(line) => Some(Ok(line)),
-            None => self.virtio.take_note().map(Err),
+            None => self
+                .virtio
+                .take_note()
+                .or_else(|| self.pci.take_note())
+                .map(Err),
         }
     }
 
@@ -378,9 +395,7 @@ impl Platform {
     /// network card is polled for frames every millisecond.
     pub fn next_event(&self) -> Option<u64> {
         let pit = self.pit.next_irq0().map(|ticks| self.clock.tsc_at(ticks));
-        let poll = self
-            .virtio
-            .polled()
+        let poll = (self.virtio.polled() || self.pci.polled())
             .then(|| self.now.saturating_add(self.clock.hz / 1000));
         [pit, self.irqs.next_event(), poll]
             .into_iter()
@@ -392,9 +407,7 @@ impl Platform {
     /// PIT and virtio polling deadlines.
     pub fn next_event_for(&self, cpu: usize) -> Option<u64> {
         let pit = self.pit.next_irq0().map(|ticks| self.clock.tsc_at(ticks));
-        let poll = self
-            .virtio
-            .polled()
+        let poll = (self.virtio.polled() || self.pci.polled())
             .then(|| self.now.saturating_add(self.clock.hz / 1000));
         [pit, self.irqs.next_event_for(cpu), poll]
             .into_iter()
@@ -419,6 +432,46 @@ fn mask(size: u8) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::virtio::pci::Devices as PciDevices;
+    use crate::virtio::queue::Queue;
+    use alloc::boxed::Box;
+
+    #[derive(Debug)]
+    struct PciProbe;
+
+    impl crate::virtio::Device for PciProbe {
+        fn name(&self) -> &'static str {
+            "pci-probe"
+        }
+
+        fn id(&self) -> u32 {
+            2
+        }
+
+        fn features(&self) -> u64 {
+            0x1234_5678
+        }
+
+        fn queues(&self) -> usize {
+            0
+        }
+
+        fn config(&self, offset: u64) -> u8 {
+            if offset == 0 {
+                0x5a
+            } else {
+                0
+            }
+        }
+
+        fn process(
+            &mut self,
+            _queues: &mut [Queue],
+            _ram: &mut dyn GuestRam,
+        ) -> Result<bool, String> {
+            Ok(false)
+        }
+    }
 
     /// A 1 GHz TSC that starts at 1000.
     const CLOCK: Clock = Clock {
@@ -543,6 +596,7 @@ mod tests {
     #[test]
     fn empty_bus_pci_and_reset() {
         let mut p = pc();
+        assert_eq!(p.read(0xcf9, 1, 0), 0xff);
         assert_eq!(p.read(0x60, 1, 0), 0xff);
         assert_eq!(p.read(0x64, 2, 0), 0xffff);
         assert_eq!(p.read(0x4d0, 1, 0), 0);
@@ -552,7 +606,7 @@ mod tests {
         assert_eq!(p.read(0xcfc, 4, 0), u32::MAX);
         assert_eq!(p.read(0xcfe, 2, 0), 0xffff);
         assert_eq!(p.write(0xcfc, 4, 0, 0), Effect::None);
-        assert_eq!(p.read(0xcf8, 1, 0), 0xff);
+        assert_eq!(p.read(0xcf8, 1, 0), 0xfc);
         assert_eq!(p.write(0xcf9, 1, 0x02, 0), Effect::None);
         assert_eq!(p.write(0xcf9, 1, 0x06, 0), Effect::Reset);
         assert_eq!(p.write(0x64, 1, 0xd1, 0), Effect::None);
@@ -560,6 +614,39 @@ mod tests {
         // A 16-bit write spanning a reset port still resets.
         assert_eq!(p.write(0x63, 2, 0xfe00, 0), Effect::Reset);
         assert_eq!(p.acknowledge(), None);
+    }
+
+    #[test]
+    fn pci_configuration_and_bar_access_through_platform() {
+        let mut p = pc();
+        assert_eq!(crate::virtio::Device::name(&PciProbe), "pci-probe");
+        let mut ram = crate::virtio::testing::Ram::new(0x1000);
+        let mut probe = PciProbe;
+        assert_eq!(
+            crate::virtio::Device::process(&mut probe, &mut [], &mut ram),
+            Ok(false)
+        );
+        let mut devices = PciDevices::new();
+        devices.add(Box::new(PciProbe)).unwrap();
+        p.attach_pci(devices);
+
+        p.write(0xcf8, 4, 0x8000_0800, 0);
+        assert_eq!(p.read(0xcfc, 4, 0), 0x1042_1af4);
+        assert_eq!(p.read(0xcfd, 2, 0), 0x421a);
+        p.write(0xcfb, 1, 0x80, 0);
+        assert_eq!(p.read(0xcfb, 1, 0), 0x80);
+
+        p.write(0xcf8, 4, 0x8000_0810, 0);
+        p.write(0xcfc, 4, 0xe000_0000, 0);
+        p.write(0xcf8, 4, 0x8000_0804, 0);
+        p.write(0xcfc, 1, 2, 0);
+        assert_eq!(p.mmio_read(0xe000_0004, 4, 0), 0x1234_5678);
+        assert_eq!(p.mmio_read(0xe000_0300, 1, 0), 0x5a);
+        assert_eq!(p.mmio_read(0xe000_0301, 1, 0), 0);
+        assert_eq!(p.next_event(), None);
+
+        p.write(0xcfb, 1, 0, 0);
+        assert_eq!(p.read(0xcfc, 4, 0), u32::MAX);
     }
 
     #[test]

@@ -20,6 +20,7 @@ pub mod blk;
 pub mod console;
 pub mod disk;
 pub mod net;
+pub mod pci;
 pub mod queue;
 
 use alloc::boxed::Box;

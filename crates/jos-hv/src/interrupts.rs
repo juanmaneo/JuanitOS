@@ -295,6 +295,16 @@ impl Interrupts {
     }
 }
 
+impl crate::pci::InterruptRouter for Interrupts {
+    fn set_line(&mut self, line: u8, level: bool) {
+        self.set_irq(line, level);
+    }
+
+    fn send(&mut self, message: Message) {
+        self.deliver(&message);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::vec;
@@ -443,6 +453,7 @@ mod tests {
     }
 
     #[test]
+
     fn invalid_cpu_indices_do_not_alias_the_boot_apic() {
         let mut irqs = Interrupts::new_smp(0, 1_000_000_000);
         assert_eq!(irqs.cpu_count(), 1);
@@ -520,6 +531,39 @@ mod tests {
         irqs.mmio_write_for(0, LAPIC + 0x310, 4, 5 << 24, 0);
         irqs.mmio_write_for(0, LAPIC + 0x300, 4, (1 << 8) | 0x61, 0);
         assert!((0..3).all(|cpu| !irqs.pending_for(cpu)));
+    }
+
+    #[test]
+    fn pci_interrupt_router_delivers_intx_and_msi() {
+        let mut i = Interrupts::new(1_000_000_000);
+        apic_mode(&mut i, 17, 0xa040);
+        crate::pci::InterruptRouter::set_line(&mut i, 17, true);
+        assert_eq!(i.acknowledge(), Some(0x40));
+        crate::pci::InterruptRouter::set_line(&mut i, 17, false);
+        i.mmio_write(LAPIC + 0xb0, 4, 0, 0);
+        crate::pci::InterruptRouter::send(
+            &mut i,
+            Message {
+                vector: 0x41,
+                delivery: lapic::Delivery::Fixed,
+                level: false,
+                level_assert: false,
+                destination: lapic::Destination::Physical(0),
+            },
+        );
+        assert_eq!(i.acknowledge(), Some(0x41));
+        i.mmio_write(LAPIC + 0xb0, 4, 0, 0);
+        crate::pci::InterruptRouter::send(
+            &mut i,
+            Message {
+                vector: 0x42,
+                delivery: lapic::Delivery::Fixed,
+                level: false,
+                level_assert: false,
+                destination: lapic::Destination::Physical(5),
+            },
+        );
+        assert_eq!(i.acknowledge(), None);
     }
 
     #[test]
