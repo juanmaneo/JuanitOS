@@ -26,6 +26,7 @@
 #   tools/uefi-test.sh hv-linux-smp [K]  # same on 4 CPUs: four Linux VMs at once
 #   tools/uefi-test.sh hv-linux-vcpu [K] # one Linux VM with four concurrently running vCPUs
 #   tools/uefi-test.sh hv-freebsd-vcpu [K] # one FreeBSD VM with two concurrently running vCPUs
+#   tools/uefi-test.sh hv-freebsd-pci [K] [RESCUE_DIR] # FreeBSD virtio-pci block/net + DMA
 #   tools/uefi-test.sh hv-linux-shadow [K] # hv-linux with shadow paging (-cpu host,-npt)
 #   tools/uefi-test.sh hv-linux-sched [K] # four Linux VMs sharing 2 CPUs
 #   tools/uefi-test.sh hv-linux-disk [K] # same with an ext4 image (mke2fs) as the VM's
@@ -521,14 +522,28 @@ hv-linux|hv-linux-shot|hv-linux-smp|hv-linux-vcpu|hv-linux-shadow|hv-linux-sched
 		grep -q "guest> .*$found" "$log" || { echo "$mode: no '$found' in the kernel log"; exit 1; }
 	done
 	echo "$mode: Linux booted to userspace on its APICs and halted" ;;
-hv-freebsd|hv-freebsd-vcpu)
+hv-freebsd|hv-freebsd-vcpu|hv-freebsd-pci)
 	mode=$1
 	[ -w /dev/kvm ] || { echo "$mode needs KVM (/dev/kvm)"; exit 1; }
 	[ -f "$uefi/jos-hv.efi" ] || build
 	kernel=${2:-$work/freebsd/boot/kernel/kernel}
-	[ -f "$kernel" ] || "$here/tools/fetch-freebsd.sh" kernel
+	if [ ! -f "$kernel" ]; then
+		[ -z "${2:-}" ] || { echo "$mode: $kernel not found"; exit 1; }
+		"$here/tools/fetch-freebsd.sh" kernel
+		kernel=$work/freebsd/boot/kernel/kernel
+	fi
+	rescue=${3:-$work/freebsd/rescue}
+	if [ ! -f "$rescue/rescue" ]; then
+		[ -z "${3:-}" ] || { echo "$mode: $rescue/rescue not found"; exit 1; }
+		"$here/tools/fetch-freebsd.sh" rescue
+		rescue=$work/freebsd/rescue
+	fi
 	# The root file system: /rescue, and an /etc/rc that powers off.
-	"$here/tools/hv-freebsd-root.sh" "$out/hv-freebsd-root.iso"
+	if [ "$mode" = hv-freebsd-pci ]; then
+		"$here/tools/hv-freebsd-root.sh" "$out/hv-freebsd-root.iso" "$rescue" pci
+	else
+		"$here/tools/hv-freebsd-root.sh" "$out/hv-freebsd-root.iso" "$rescue"
+	fi
 	# The kernel environment, as /boot/loader.conf would set it.
 	conf="$out/LOADER.CONF"
 	printf '%s\n' 'boot_verbose="YES"' 'kern.panic_reboot_wait_time="0"' > "$conf"
@@ -540,6 +555,19 @@ hv-freebsd|hv-freebsd-vcpu)
 			"$conf=EFI/JUANITOS/GUEST/LOADER.CONF" \
 			"$out/hv-freebsd-root.iso=EFI/JUANITOS/GUEST/MFSROOT" \
 			"$out/VMS=EFI/JUANITOS/VMS"
+	elif [ "$mode" = hv-freebsd-pci ]; then
+		command -v mke2fs >/dev/null || { echo "$mode needs mke2fs (e2fsprogs) for the disk"; exit 1; }
+		command -v truncate >/dev/null || { echo "$mode needs truncate for the disk image"; exit 1; }
+		truncate -s 16M "$out/DISK"
+		mke2fs -q -t ext4 -F -L josdisk "$out/DISK" 16M
+		printf 'vms 1\nnet 0 0 0 app 1 02:6a:6f:73:00:10\n' > "$out/VMS"
+		fat_image "$out/hv-freebsd.img" 96 \
+			"$uefi/jos-hv.efi=EFI/BOOT/BOOTX64.EFI" \
+			"$kernel=EFI/JUANITOS/GUEST/KERNEL" \
+			"$conf=EFI/JUANITOS/GUEST/LOADER.CONF" \
+			"$out/hv-freebsd-root.iso=EFI/JUANITOS/GUEST/MFSROOT" \
+			"$out/DISK=EFI/JUANITOS/GUEST/DISK" \
+			"$out/VMS=EFI/JUANITOS/VMS"
 	else
 		fat_image "$out/hv-freebsd.img" 96 \
 			"$uefi/jos-hv.efi=EFI/BOOT/BOOTX64.EFI" \
@@ -550,6 +578,9 @@ hv-freebsd|hv-freebsd-vcpu)
 	echo "$mode: $kernel"
 	if [ "$mode" = hv-freebsd-vcpu ]; then
 		RUN_SMP=2 RUN_MEM=1024 run "$mode" 120 -drive format=raw,file="$out/hv-freebsd.img" \
+			-device isa-debug-exit,iobase=0xf4,iosize=0x04
+	elif [ "$mode" = hv-freebsd-pci ]; then
+		RUN_MEM=1024 run "$mode" 150 -drive format=raw,file="$out/hv-freebsd.img" \
 			-device isa-debug-exit,iobase=0xf4,iosize=0x04
 	else
 		RUN_MEM=1024 run "$mode" 90 -drive format=raw,file="$out/hv-freebsd.img" \
@@ -565,7 +596,29 @@ hv-freebsd|hv-freebsd-vcpu)
 		grep -qF "$want" "$log" || { echo "$mode: no '$want' on the console"; exit 1; }
 	done
 	[ "$qemu_status" -eq 33 ] || { echo "$mode: jos-hv reported failure (qemu exit $qemu_status)"; exit 1; }
-	if [ "$mode" = hv-freebsd-vcpu ]; then
+	if [ "$mode" = hv-freebsd-pci ]; then
+		grep -qi 'pci0: <ACPI PCI bus>' "$log" || \
+			{ echo "$mode: FreeBSD did not attach the ACPI PCI root bridge"; exit 1; }
+		grep -qi 'virtio_pci[0-9]*:' "$log" || \
+			{ echo "$mode: FreeBSD did not enumerate a virtio_pci function"; exit 1; }
+		grep -qF 'vtblk0: <VirtIO Block Adapter> on virtio_pci' "$log" || \
+			{ echo "$mode: FreeBSD did not attach the virtio block driver"; exit 1; }
+		grep -qF 'GEOM: new disk vtbd0' "$log" || \
+			{ echo "$mode: FreeBSD did not expose the vtbd0 disk"; exit 1; }
+		grep -qF 'vtnet0:' "$log" || { echo "$mode: FreeBSD did not attach vtnet0"; exit 1; }
+		grep -qF 'JuanitOS: FreeBSD PCI block device attached: vtbd0' "$log" || \
+			{ echo "$mode: userland did not confirm the block device"; exit 1; }
+		grep -qF 'JuanitOS: FreeBSD PCI network device attached: vtnet0' "$log" || \
+			{ echo "$mode: userland did not confirm the network device"; exit 1; }
+		grep -qF 'JuanitOS: FreeBSD PCI block I/O verified' "$log" || \
+			{ echo "$mode: FreeBSD block read/write/read-back failed"; exit 1; }
+
+		grep -F 'virtio_pci' "$log"
+		grep -F 'vtblk0:' "$log"
+		grep -F 'GEOM: new disk vtbd0' "$log"
+		grep -F 'vtnet0:' "$log"
+		echo "$mode: actual FreeBSD virtio-pci block/network attached; block virtqueue DMA read-back passed"
+	elif [ "$mode" = hv-freebsd-vcpu ]; then
 		grep -qF 'Scheduler: 2 vCPU(s) on 2 processor(s)' "$log" || \
 			{ echo "$mode: one VM did not schedule two vCPUs on two processors"; exit 1; }
 		grep -qF 'MADT: Found CPU APIC ID 1 ACPI ID 1: enabled' "$log" || \

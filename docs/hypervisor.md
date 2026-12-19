@@ -79,6 +79,7 @@ tools/uefi-test.sh hv-linux-smp       # four Linux VMs
 tools/uefi-test.sh hv-linux-disk      # ext4 read, write and read-back
 tools/uefi-test.sh hv-linux-net       # two app-role VMs boot, but cannot reach each other
 tools/uefi-test.sh hv-freebsd         # FreeBSD to userland and ACPI power-off
+tools/uefi-test.sh hv-freebsd-pci     # actual FreeBSD virtio-pci block/net attach + DMA I/O
 tools/uefi-test.sh hv-sched           # eight VMs on two CPUs
 tools/uefi-test.sh hv-linux-sched     # four Linux VMs on two CPUs
 tools/uefi-test.sh hv-shadow          # paging tests without NPT

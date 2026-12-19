@@ -530,10 +530,7 @@ mod tests {
         );
         assert!(!irqs.pending_for(2));
         assert_eq!(irqs.mmio_read_for(2, LAPIC + 0x80, 4, 0), Some(0));
-        assert_eq!(
-            irqs.mmio_read_for(2, LAPIC + 0x320, 4, 0),
-            Some(1 << 16)
-        );
+        assert_eq!(irqs.mmio_read_for(2, LAPIC + 0x320, 4, 0), Some(1 << 16));
         assert_eq!(irqs.next_event_for(2), None);
         irqs.mmio_write_for(0, LAPIC + 0x300, 4, (6 << 8) | 0x80, 0);
         assert_eq!(

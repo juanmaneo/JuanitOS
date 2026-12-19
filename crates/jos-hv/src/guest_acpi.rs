@@ -16,9 +16,9 @@
 //! |       | 0xCF9, the CMOS century, legacy devices but no 8042 or VGA  |
 //! | FACS  | empty (no sleep states to wake from)                         |
 //! | DSDT  | a processor device per CPU, COM1, the RTC and the PIT with    |
-//! |       | their resources, the virtio-mmio devices (`LNRO0005`, as on  |
-//! |       | QEMU's microvm: registers and a level-triggered, active-high |
-//! |       | I/O APIC line), and `\_S5` (soft off, [`crate::pm::SLP_TYP_S5`]) |
+//! |       | their resources, optional virtio-mmio devices (`LNRO0005`) or |
+//! |       | a PCI root bridge (`PNP0A08`) with bus, I/O and MMIO resources |
+//! |       | and direct interrupt routes, and `\_S5` (soft off)             |
 //! | MADT  | a local APIC per CPU (ACPI UID = APIC ID), the I/O APIC at    |
 //! |       | GSI 0, IRQ 0 on GSI 2, the SCI level-triggered, and LINT1 as  |
 //! |       | every processor's NMI input                                  |
@@ -32,6 +32,7 @@ use alloc::vec::Vec;
 use crate::interrupts::{IOAPIC_ID, PIT_PIN};
 use crate::ioapic;
 use crate::lapic;
+use crate::pci::Address;
 use crate::pm;
 
 /// Where the tables go: the RSDP first, 16-byte aligned in the
@@ -62,6 +63,16 @@ const CENTURY: u8 = 0x32;
 /// active-high level-triggered (the SCI).
 const ISO_CONFORMING: u16 = 0;
 const ISO_LEVEL_HIGH: u16 = 1 | (3 << 2);
+
+/// The PCI root bridge's I/O-port aperture. It does not cover legacy
+/// devices or PCI configuration mechanism #1 at 0xCF8-0xCFF.
+pub const PCI_IO_START: u16 = 0x1000;
+pub const PCI_IO_END: u16 = 0xffff;
+/// The PCI root bridge's 32-bit MMIO aperture: above supported guest RAM,
+/// ending immediately before the virtio-mmio range and both APIC pages.
+pub const PCI_MMIO_START: u64 = 0xc000_0000;
+pub const PCI_MMIO_END: u64 = 0xfeaf_ffff;
+const PCI_MMIO_LENGTH: u64 = PCI_MMIO_END - PCI_MMIO_START + 1;
 
 /// A table: the standard header, then `body`, with its checksum.
 fn table(signature: &[u8; 4], revision: u8, body: &[u8]) -> Vec<u8> {
@@ -162,6 +173,50 @@ fn madt(cpus: u8) -> Vec<u8> {
 /// and I/O APIC line, see [`crate::virtio::Devices::windows`]), to be
 /// loaded at [`RSDP_ADDR`].
 pub fn tables(cpus: u8, virtio: &[(u64, u8)]) -> Vec<u8> {
+    tables_inner(cpus, virtio, None)
+}
+
+/// The tables for a PCI guest. The root bridge's MMIO aperture begins at
+/// [`PCI_MMIO_START`], so RAM must end at or below it. `routes` contains
+/// `(BDF, zero-based INTx pin, GSI)` entries for the root bus.
+pub fn tables_with_pci(
+    cpus: u8,
+    guest_memory_size: u64,
+    virtio: &[(u64, u8)],
+    routes: &[(Address, u8, u8)],
+) -> Result<Vec<u8>, alloc::string::String> {
+    if guest_memory_size > PCI_MMIO_START {
+        return Err(alloc::format!(
+            "guest RAM of {guest_memory_size:#x} bytes overlaps the PCI MMIO aperture at {PCI_MMIO_START:#x}"
+        ));
+    }
+    if routes.len() > usize::from(u8::MAX) {
+        return Err(alloc::string::String::from(
+            "PCI _PRT cannot encode more than 255 routes",
+        ));
+    }
+    let invalid_route = routes.iter().copied().find(|(address, pin, gsi)| {
+        Address::new(address.bus, address.device, address.function).is_none()
+            || address.bus != 0
+            || *pin >= 4
+            || *gsi >= ioapic::PINS
+    });
+    if let Some((address, pin, gsi)) = invalid_route {
+        return Err(alloc::format!(
+            "PCI _PRT route {:02x}:{:02x}.{} pin {pin} GSI {gsi} is outside the root bus resources",
+            address.bus,
+            address.device,
+            address.function
+        ));
+    }
+    Ok(tables_inner(cpus, virtio, Some(routes)))
+}
+
+fn tables_inner(
+    cpus: u8,
+    virtio: &[(u64, u8)],
+    pci_routes: Option<&[(Address, u8, u8)]>,
+) -> Vec<u8> {
     let cpus = cpus.max(1);
     let base = RSDP_ADDR as u32;
     let mut out = alloc::vec![0u8; 64];
@@ -172,7 +227,7 @@ pub fn tables(cpus: u8, virtio: &[(u64, u8)]) -> Vec<u8> {
         at
     };
     let facs = place(&mut out, &facs(), 64);
-    let dsdt = place(&mut out, &aml::dsdt(cpus, virtio), 16);
+    let dsdt = place(&mut out, &aml::dsdt(cpus, virtio, pci_routes), 16);
     let fadt = place(&mut out, &fadt(facs, dsdt), 16);
     let madt = place(&mut out, &madt(cpus), 16);
     let mut rsdt = Vec::new();
@@ -201,6 +256,7 @@ pub fn tables(cpus: u8, virtio: &[(u64, u8)]) -> Vec<u8> {
 mod aml {
     use alloc::vec::Vec;
 
+    use super::{Address, PCI_IO_END, PCI_IO_START, PCI_MMIO_END, PCI_MMIO_LENGTH, PCI_MMIO_START};
     use crate::pm;
     use crate::virtio;
 
@@ -322,6 +378,70 @@ mod aml {
         package(&[BUFFER], &content)
     }
 
+    /// The PCI root bridge's bus, I/O and MMIO windows, encoded as one
+    /// ACPI resource template.
+    pub(super) fn pci_resources() -> Vec<u8> {
+        let mut template = alloc::vec![0x88, 0x0d, 0x00, 0x02, 0x0c, 0x00];
+        for value in [0u16, 0, 0, 0, 1] {
+            template.extend_from_slice(&value.to_le_bytes());
+        }
+
+        template.extend_from_slice(&[0x88, 0x0d, 0x00, 0x01, 0x0c, 0x03]);
+        let io_length = PCI_IO_END - PCI_IO_START + 1;
+        for value in [0, PCI_IO_START, PCI_IO_END, 0, io_length] {
+            template.extend_from_slice(&value.to_le_bytes());
+        }
+
+        template.extend_from_slice(&[0x87, 0x17, 0x00, 0x00, 0x0c, 0x01]);
+        for value in [
+            0u32,
+            PCI_MMIO_START as u32,
+            PCI_MMIO_END as u32,
+            0,
+            PCI_MMIO_LENGTH as u32,
+        ] {
+            template.extend_from_slice(&value.to_le_bytes());
+        }
+        template.extend_from_slice(&[0x79, 0]);
+
+        let mut content = integer(template.len() as u32);
+        content.extend_from_slice(&template);
+        package(&[BUFFER], &content)
+    }
+
+    /// Direct PCI INTx routes, one package per function and pin.
+    pub(super) fn pci_routes(routes: &[(Address, u8, u8)]) -> Vec<u8> {
+        let mut content = alloc::vec![routes.len() as u8];
+        for &(address, pin, gsi) in routes {
+            let mut entry = alloc::vec![4];
+            entry.extend(integer(
+                (u32::from(address.device) << 16) | u32::from(address.function),
+            ));
+            entry.extend(integer(u32::from(pin)));
+            entry.push(ZERO);
+            entry.extend(integer(u32::from(gsi)));
+            content.extend(package(&[PACKAGE], &entry));
+        }
+        package(&[PACKAGE], &content)
+    }
+
+    /// The ACPI PCI Express root bridge and compatibility ID.
+    fn pci_root(routes: &[(Address, u8, u8)]) -> Vec<u8> {
+        let mut body = name(b"_HID", &{
+            let mut value = alloc::vec![DWORD];
+            value.extend_from_slice(&eisa_id(b"PNP0A08").to_le_bytes());
+            value
+        });
+        let mut compatible = alloc::vec![DWORD];
+        compatible.extend_from_slice(&eisa_id(b"PNP0A03").to_le_bytes());
+        body.extend(name(b"_CID", &compatible));
+        body.extend(name(b"_SEG", &integer(0)));
+        body.extend(name(b"_BBN", &integer(0)));
+        body.extend(name(b"_CRS", &pci_resources()));
+        body.extend(name(b"_PRT", &pci_routes(routes)));
+        device(b"PCI0", &body)
+    }
+
     /// Virtio-mmio device `n`, the way Linux's virtio_mmio driver finds
     /// it in ACPI: `_HID` "LNRO0005", `_CRS` its registers and line, and
     /// `_CCA` (coherent DMA).
@@ -359,8 +479,12 @@ mod aml {
     }
 
     /// The DSDT of a VM with `cpus` processors and the virtio devices
-    /// `virtio`.
-    pub fn dsdt(cpus: u8, virtio: &[(u64, u8)]) -> Vec<u8> {
+    /// `virtio`, optionally including a PCI root bridge.
+    pub fn dsdt(
+        cpus: u8,
+        virtio: &[(u64, u8)],
+        pci_routes: Option<&[(Address, u8, u8)]>,
+    ) -> Vec<u8> {
         let mut sb = alloc::vec![ROOT, b'_', b'S', b'B', b'_'];
         for n in 0..cpus {
             let mut body = name(b"_HID", &string(b"ACPI0007"));
@@ -370,6 +494,9 @@ mod aml {
         sb.extend(legacy(b"COM1", b"PNP0501", 0x3f8, 8, 4));
         sb.extend(legacy(b"RTC_", b"PNP0B00", 0x70, 2, 8));
         sb.extend(legacy(b"TIMR", b"PNP0100", 0x40, 4, 0));
+        if let Some(routes) = pci_routes {
+            sb.extend(pci_root(routes));
+        }
         for (n, &(base, gsi)) in (0..=u8::MAX).zip(virtio) {
             sb.extend(virtio_mmio(n, base, gsi));
         }
@@ -405,6 +532,62 @@ mod aml {
             assert_eq!(p.len(), 0x42);
             let p = package(&[0x12], &[7; 0x1000]);
             assert_eq!(p[1..4], [0x83, 0x00, 0x01]);
+        }
+
+        #[test]
+        fn pci_resource_descriptors_are_non_overlapping() {
+            assert_eq!(PCI_MMIO_START, 0xc000_0000);
+            assert_eq!(PCI_MMIO_END + 1, virtio::MMIO_BASE);
+            const {
+                assert!(PCI_MMIO_END < crate::ioapic::BASE);
+                assert!(PCI_MMIO_END < crate::lapic::DEFAULT_BASE);
+                assert!(PCI_IO_START > 0xcf9);
+            }
+
+            let expected = alloc::vec![
+                0x11, 0x3f, 0x0a, 0x3c, 0x88, 0x0d, 0x00, 0x02, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x88, 0x0d, 0x00, 0x01, 0x0c, 0x03, 0x00, 0x00,
+                0x00, 0x10, 0xff, 0xff, 0x00, 0x00, 0x00, 0xf0, 0x87, 0x17, 0x00, 0x00, 0x0c, 0x01,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0xff, 0xff, 0xaf, 0xfe, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0xb0, 0x3e, 0x79, 0x00,
+            ];
+            assert_eq!(pci_resources(), expected);
+        }
+
+        #[test]
+        fn pci_prt_encodes_device_pin_and_gsi() {
+            let routes = [
+                (
+                    Address {
+                        bus: 0,
+                        device: 1,
+                        function: 0,
+                    },
+                    0,
+                    16,
+                ),
+                (
+                    Address {
+                        bus: 0,
+                        device: 2,
+                        function: 0,
+                    },
+                    0,
+                    17,
+                ),
+            ];
+            assert_eq!(
+                pci_routes(&routes),
+                [
+                    0x12, 0x1a, 0x02, 0x12, 0x0b, 0x04, 0x0c, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+                    0x0a, 0x10, 0x12, 0x0b, 0x04, 0x0c, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x0a,
+                    0x11,
+                ]
+            );
+            assert_eq!(pci_routes(&[]), [0x12, 0x02, 0x00]);
+            assert!(pci_root(&[])
+                .windows(pci_routes(&routes).len())
+                .all(|w| w != pci_routes(&routes)));
         }
     }
 }
@@ -518,6 +701,131 @@ mod tests {
         assert!(find(
             b"\x00\x10\xb0\xfe\x00\x10\x00\x00\x89\x06\x00\x01\x01\x11"
         ));
+    }
+
+    #[test]
+    fn pci_root_bridge_and_interrupts_are_in_the_dsdt() {
+        let routes = [
+            (
+                Address {
+                    bus: 0,
+                    device: 1,
+                    function: 0,
+                },
+                0,
+                16,
+            ),
+            (
+                Address {
+                    bus: 0,
+                    device: 2,
+                    function: 0,
+                },
+                0,
+                17,
+            ),
+        ];
+        let block = tables_with_pci(1, 512 << 20, &[], &routes).expect("valid PCI tables");
+        let xsdt = at(&block, u64_at(&block, 24));
+        let fadt = at(&block, u64_at(xsdt, 36));
+        let dsdt = at(&block, u64::from(u32_at(fadt, 40)));
+        let find = |needle: &[u8]| dsdt.windows(needle.len()).any(|w| w == needle);
+
+        assert!(find(b"PCI0\x08_HID\x0c\x41\xd0\x0a\x08"));
+        assert!(find(b"_CID\x0c\x41\xd0\x0a\x03"));
+        assert!(find(b"_SEG\x00\x08_BBN\x00\x08_CRS"));
+        assert!(find(b"_PRT\x12"));
+        assert!(find(&aml::pci_resources()));
+        assert!(find(&aml::pci_routes(&routes)));
+        assert!(!find(b"LNRO0005"));
+        const { assert!(PCI_MMIO_START >= 512 << 20) };
+
+        let empty = tables_with_pci(1, 512 << 20, &[], &[]).expect("empty PCI root");
+        let empty_xsdt = at(&empty, u64_at(&empty, 24));
+        let empty_fadt = at(&empty, u64_at(empty_xsdt, 36));
+        let empty_dsdt = at(&empty, u64::from(u32_at(empty_fadt, 40)));
+        assert!(empty_dsdt.windows(3).any(|w| w == [0x12, 0x02, 0x00]));
+
+        for (route, message) in [
+            (
+                (
+                    Address {
+                        bus: 1,
+                        device: 1,
+                        function: 0,
+                    },
+                    0,
+                    16,
+                ),
+                "outside the root bus resources",
+            ),
+            (
+                (
+                    Address {
+                        bus: 0,
+                        device: 32,
+                        function: 0,
+                    },
+                    0,
+                    16,
+                ),
+                "outside the root bus resources",
+            ),
+            (
+                (
+                    Address {
+                        bus: 0,
+                        device: 1,
+                        function: 8,
+                    },
+                    0,
+                    16,
+                ),
+                "outside the root bus resources",
+            ),
+            (
+                (
+                    Address {
+                        bus: 0,
+                        device: 1,
+                        function: 0,
+                    },
+                    4,
+                    16,
+                ),
+                "outside the root bus resources",
+            ),
+            (
+                (
+                    Address {
+                        bus: 0,
+                        device: 1,
+                        function: 0,
+                    },
+                    0,
+                    ioapic::PINS,
+                ),
+                "outside the root bus resources",
+            ),
+        ] {
+            let error = tables_with_pci(1, 512 << 20, &[], &[route])
+                .expect_err("invalid route must be rejected");
+            assert!(error.contains(message));
+        }
+        assert!(tables_with_pci(1, PCI_MMIO_START + 1, &[], &[]).is_err());
+        let too_many = alloc::vec![
+            (
+                Address {
+                    bus: 0,
+                    device: 1,
+                    function: 0,
+                },
+                0,
+                16,
+            );
+            256
+        ];
+        assert!(tables_with_pci(1, 512 << 20, &[], &too_many).is_err());
     }
 
     #[test]

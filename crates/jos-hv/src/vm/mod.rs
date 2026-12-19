@@ -643,10 +643,9 @@ pub fn run_guest(
             ExitKind::Hlt => {
                 let mut platform = shared.platform.lock();
                 let mut ram = shared.memory;
-                match vcpu
-                    .skip_instruction()
-                    .and_then(|()| wait_for_interrupt(label, &mut platform, &mut ram, topology.index))
-                {
+                match vcpu.skip_instruction().and_then(|()| {
+                    wait_for_interrupt(label, &mut platform, &mut ram, topology.index)
+                }) {
                     Ok(Some(deadline)) => {
                         blocked = Some(deadline);
                         Ok(())

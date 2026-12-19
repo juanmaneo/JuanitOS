@@ -22,9 +22,10 @@
 //! - a flat binary for 0000:7C00, `\EFI\JUANITOS\GUEST.BIN`;
 //! - the built-in real-to-long-mode guest of [`vm::guest`].
 //!
-//! A Linux VM also gets virtio devices ([`devices`]): a disk if the
-//! volume has `\EFI\JUANITOS\GUEST\DISK`, a console, and only the
-//! network interfaces explicitly assigned in `\EFI\JUANITOS\VMS`.
+//! Linux VMs get virtio-mmio devices; FreeBSD VMs get modern virtio-pci
+//! block and network devices. Both use the disk at
+//! `\EFI\JUANITOS\GUEST\DISK` and only the network interfaces explicitly
+//! assigned in `\EFI\JUANITOS\VMS`; Linux also gets a virtio-console.
 //!
 //! Every VM runs its own copy of it, as far as memory goes. The kernel
 //! relays the guests' consoles, reports how each ended on the screen and
@@ -74,6 +75,7 @@ use jos_hv::linux::{self, Kernel};
 
 use jos_hv::rtc::DateTime;
 use jos_hv::seg::StartState;
+use jos_hv::virtio::{pci::Devices as PciDevices, Devices as VirtioDevices};
 
 use uefi::boot::{self, MemoryType, OpenProtocolAttributes, OpenProtocolParams};
 use uefi::mem::memory_map::MemoryMap;
@@ -455,7 +457,8 @@ fn run() -> bool {
     // still tell.
     let guest = find_guest();
     let linux = matches!(guest, Guest::Linux { .. });
-    let disk = if linux {
+    let freebsd = matches!(guest, Guest::FreeBsd { .. });
+    let disk = if linux || freebsd {
         devices::load_disk().unwrap_or_else(|e| {
             println!("Disk: {e}");
             None
@@ -571,8 +574,8 @@ fn run() -> bool {
         println!("Network: a configured port names a VM outside 0..{count}");
         return false;
     }
-    if !linux && network.iter().any(|port| port.vm.is_some()) {
-        println!("Network: guest interfaces require a Linux guest with virtio-net support");
+    if !linux && !freebsd && network.iter().any(|port| port.vm.is_some()) {
+        println!("Network: guest interfaces require a Linux or FreeBSD virtio guest");
         return false;
     }
     let hub = if network.is_empty() {
@@ -594,12 +597,19 @@ fn run() -> bool {
                 break;
             }
         };
-        let devices = if linux {
-            devices::for_vm(&mut pm, i, disk, network, hub)
+        let device_bus = if linux {
+            Some(devices::DeviceBus::Mmio)
+        } else if freebsd {
+            Some(devices::DeviceBus::Pci)
         } else {
-            Ok(jos_hv::virtio::Devices::new())
+            None
         };
-        let devices = match devices {
+        let device_set = if let Some(bus) = device_bus {
+            devices::for_vm(&mut pm, i, disk, network, hub, bus)
+        } else {
+            Ok((VirtioDevices::new(), PciDevices::new()))
+        };
+        let (devices, pci_devices) = match device_set {
             Ok(devices) => devices,
             Err(e) => {
                 println!("VM {i}: {e}");
@@ -607,7 +617,13 @@ fn run() -> bool {
             }
         };
         let loaded = match load_guest(&mut pm, &guest, tsc_hz).and_then(|loaded| {
-            let acpi = guest_acpi::tables(cpus as u8, &devices.windows());
+            let windows = devices.windows();
+            let acpi = if freebsd {
+                let routes: Vec<_> = pci_devices.interrupt_routes().collect();
+                guest_acpi::tables_with_pci(cpus as u8, loaded.memory.size, &windows, &routes)?
+            } else {
+                guest_acpi::tables(cpus as u8, &windows)
+            };
             loaded.memory.load(guest_acpi::RSDP_ADDR, &acpi)?;
             Ok(loaded)
         }) {
@@ -632,6 +648,7 @@ fn run() -> bool {
             tsc_hz,
             now,
             devices,
+            pci_devices,
             cpus,
         });
     }

@@ -23,6 +23,7 @@ use jos_hv::virtio::blk::Blk;
 use jos_hv::virtio::console::Console;
 use jos_hv::virtio::disk::CowDisk;
 use jos_hv::virtio::net::{Link, Net};
+use jos_hv::virtio::pci::Devices as PciDevices;
 use jos_hv::virtio::Devices;
 use uefi::boot::{self, AllocateType, MemoryType};
 use uefi::proto::media::file::{File, FileAttribute, FileInfo, FileMode};
@@ -211,15 +212,25 @@ impl Link for Port {
     }
 }
 
-/// VM `index`'s disk, console and explicitly configured network cards.
+/// Which virtio transport this guest uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeviceBus {
+    Mmio,
+    Pci,
+}
+
+/// VM `index`'s disk and explicitly configured network cards, on the
+/// selected transport. Only MMIO guests get the Linux virtio-console.
 pub(crate) fn for_vm(
     pm: &mut PhysMemory,
     index: usize,
     disk: Option<&'static [u8]>,
     network: &[NetworkPort],
     hub: Option<&'static Hub>,
-) -> Result<Devices, String> {
+    bus: DeviceBus,
+) -> Result<(Devices, PciDevices), String> {
     let mut devices = Devices::new();
+    let mut pci = PciDevices::new();
     if let Some(image) = disk {
         let bytes = (image.len() as u64).next_multiple_of(PAGE).min(OVERLAY_MAX);
         let at = pm
@@ -229,9 +240,19 @@ pub(crate) fn for_vm(
         // SAFETY: the frames were just taken for this VM's overlay, are
         // identity-mapped and never handed out again.
         let arena = unsafe { core::slice::from_raw_parts_mut(at as *mut u8, len) };
-        devices.add(Box::new(Blk::new(CowDisk::new(image, Box::new(arena)))))?;
+        let block = Box::new(Blk::new(CowDisk::new(image, Box::new(arena))));
+        match bus {
+            DeviceBus::Mmio => {
+                devices.add(block)?;
+            }
+            DeviceBus::Pci => {
+                pci.add(block)?;
+            }
+        }
     }
-    devices.add(Box::new(Console::new()))?;
+    if bus == DeviceBus::Mmio {
+        devices.add(Box::new(Console::new()))?;
+    }
     let mut interfaces: Vec<&NetworkPort> = network
         .iter()
         .filter(|port| port.vm == Some(index))
@@ -253,13 +274,21 @@ pub(crate) fn for_vm(
                 interface.device
             ));
         };
-        devices.add(Box::new(Net::new(
+        let network = Box::new(Net::new(
             mac,
             Box::new(Port {
                 hub,
                 port: interface.switch_port,
             }),
-        )))?;
+        ));
+        match bus {
+            DeviceBus::Mmio => {
+                devices.add(network)?;
+            }
+            DeviceBus::Pci => {
+                pci.add(network)?;
+            }
+        }
     }
-    Ok(devices)
+    Ok((devices, pci))
 }

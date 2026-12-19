@@ -29,6 +29,7 @@ use jos_hv::rtc::DateTime;
 use jos_hv::sched::{Config, Pick, Scheduler, VmStats, Yield};
 use jos_hv::seg::StartState;
 use jos_hv::stats::ExitStats;
+use jos_hv::virtio::pci::Devices as PciDevices;
 use jos_hv::virtio::Devices;
 use jos_hv::Vendor;
 use uefi::CStr16;
@@ -67,6 +68,7 @@ pub struct Job {
     pub tsc_hz: u64,
     pub now: DateTime,
     pub devices: Devices,
+    pub pci_devices: PciDevices,
     pub cpus: usize,
 }
 
@@ -245,6 +247,7 @@ fn build_guest(
         tsc_hz,
         now,
         devices,
+        pci_devices,
         cpus,
         ..
     } = job;
@@ -257,6 +260,7 @@ fn build_guest(
         cpus,
     );
     platform.attach(devices);
+    platform.attach_pci(pci_devices);
     let mut contexts = Vec::new();
     for local_id in 0..cpus {
         let scheduler_id = first_scheduler_id + local_id;
@@ -388,7 +392,10 @@ fn dispatch_notifications(
                 _ => prior_running,
             };
             let wake_cpu = (current == Some(jos_hv::sched::State::Runnable)
-                && !matches!(state, jos_hv::sched::State::Runnable | jos_hv::sched::State::Running(_)))
+                && !matches!(
+                    state,
+                    jos_hv::sched::State::Runnable | jos_hv::sched::State::Running(_)
+                ))
             .then(|| scheduler.home(target))
             .flatten();
             let kick_cpu = running

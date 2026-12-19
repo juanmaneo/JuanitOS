@@ -629,6 +629,20 @@ impl Devices {
             .addressed_functions()
             .map(|(address, function)| (address, function.header()))
     }
+
+    /// The root-bus INTx routes as `(BDF, zero-based pin, GSI)` entries
+    /// for the guest's ACPI `_PRT` table.
+    pub fn interrupt_routes(&self) -> impl Iterator<Item = (Address, u8, u8)> + '_ {
+        self.bus
+            .addressed_functions()
+            .filter_map(|(address, function)| {
+                (address.bus == 0).then_some((
+                    address,
+                    function.header().identity().interrupt_pin.saturating_sub(1),
+                    function.irq_line,
+                ))
+            })
+    }
 }
 
 #[inline(never)]
@@ -842,6 +856,59 @@ mod tests {
             }
         }
         assert!(devices.mmio_write(base + 0x1c, 2, 1));
+    }
+
+    #[test]
+    fn interrupt_routes_describe_root_bus_devices() {
+        let mut devices = device_bus(Box::new(Net::new(
+            [2, 0, 0, 0, 0, 1],
+            Box::new(EmptyLink::default()),
+        )));
+        assert_eq!(
+            devices.add(Box::new(Signal::default())),
+            Ok(Address {
+                bus: 0,
+                device: 2,
+                function: 0,
+            })
+        );
+        assert_eq!(
+            devices.interrupt_routes().collect::<Vec<_>>(),
+            [
+                (
+                    Address {
+                        bus: 0,
+                        device: 1,
+                        function: 0,
+                    },
+                    0,
+                    16,
+                ),
+                (
+                    Address {
+                        bus: 0,
+                        device: 2,
+                        function: 0,
+                    },
+                    0,
+                    17,
+                ),
+            ]
+        );
+
+        let mut downstream = Devices::new();
+        assert!(downstream
+            .add_at(
+                Address {
+                    bus: 1,
+                    device: 1,
+                    function: 0,
+                },
+                23,
+                Box::new(Signal::default()),
+            )
+            .is_ok());
+        assert_eq!(downstream.interrupt_routes().count(), 0);
     }
 
     #[test]
