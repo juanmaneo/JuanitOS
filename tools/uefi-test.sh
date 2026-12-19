@@ -28,8 +28,8 @@
 #   tools/uefi-test.sh hv-linux-sched [K] # four Linux VMs sharing 2 CPUs
 #   tools/uefi-test.sh hv-linux-disk [K] # same with an ext4 image (mke2fs) as the VM's
 #                                      # virtio disk, /dev/vda: read, write, read back
-#   tools/uefi-test.sh hv-linux-net [K]  # RUN_SMP (2, even) Linux VMs ping each other over
-#                                      # virtio-net through jos-hv's switch (UDP)
+#   tools/uefi-test.sh hv-linux-net [K]  # two app-role Linux VMs boot virtio-net but
+#                                      # cannot reach one another without a firewall role
 #   tools/uefi-test.sh boot-hv         # jos-boot's menu -> "Hypervisor kernel" -> jos-hv
 #   tools/uefi-test.sh mac             # the Intel Mac ESP layout (docs/mac.md): jos-boot only
 #                                      # at System/Library/CoreServices/boot.efi, no BOOTX64
@@ -406,8 +406,8 @@ hv-linux|hv-linux-shot|hv-linux-smp|hv-linux-shadow|hv-linux-sched|hv-linux-disk
 	if [ "$mode" = hv-linux-net ]; then
 		verbose=jostest=net
 	fi
-	if [ "$mode" = hv-linux-sched ]; then
-		printf 'vms 4\n' > "$out/VMS"
+	if [ "$mode" = hv-linux-net ]; then
+		printf 'vms 2\nnet 0 0 0 app 1 02:6a:6f:73:00:00\nnet 1 1 0 app 1 02:6a:6f:73:00:01\n' > "$out/VMS"
 		set -- "$@" "$out/VMS=EFI/JUANITOS/VMS"
 	fi
 	echo "$verbose" > "$out/CMDLINE"
@@ -465,14 +465,18 @@ hv-linux|hv-linux-shot|hv-linux-smp|hv-linux-shadow|hv-linux-sched|hv-linux-disk
 	fi
 	if [ "$mode" = hv-linux-net ]; then
 		vms=${RUN_SMP:-2}
-		[ $((vms % 2)) -eq 0 ] || { echo "$mode: RUN_SMP must be even (the VMs ping in pairs)"; exit 1; }
-		RUN_SMP=$vms RUN_MEM=${RUN_MEM:-$((512 * vms))} run hv-linux-net 120 \
+		[ "$vms" -eq 2 ] || { echo "$mode: this isolation test uses exactly two VMs"; exit 1; }
+		RUN_SMP=$vms RUN_MEM=${RUN_MEM:-1024} run hv-linux-net 120 \
 			-drive format=raw,file="$out/hv-linux.img" \
 			-device isa-debug-exit,iobase=0xf4,iosize=0x04
 		[ "$qemu_status" -eq 33 ] || { echo "$mode: kernel reported failure (qemu exit $qemu_status)"; exit 1; }
-		pongs=$(grep -c '^vm[0-9]*> eth0: pong from ' "$log" || true)
-		[ "$pongs" -eq "$vms" ] || { echo "$mode: $pongs of $vms VMs got an answer"; exit 1; }
-		echo "$mode: $vms Linux VMs pinged each other over virtio-net"
+		up=$(grep -c '^vm[01]> eth0: up as ' "$log" || true)
+		blocked=$(grep -c '^vm[01]> eth0: no answer from ' "$log" || true)
+		pongs=$(grep -c '^vm[01]> eth0: pong from ' "$log" || true)
+		[ "$up" -eq 2 ] || { echo "$mode: only $up of 2 NICs came up"; exit 1; }
+		[ "$blocked" -eq 2 ] && [ "$pongs" -eq 0 ] || \
+			{ echo "$mode: app isolation failed ($blocked blocked, $pongs pongs)"; exit 1; }
+		echo "$mode: two app qubes booted; switch blocked direct app-to-app traffic"
 		exit 0
 	fi
 	if [ "$mode" = hv-linux-shadow ]; then

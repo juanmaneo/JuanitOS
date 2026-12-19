@@ -34,7 +34,21 @@ weight 0 512   # relative CPU share of VM 0
 - Linux also gets virtio devices, discovered through ACPI:
   - **Disk:** `\EFI\JUANITOS\GUEST\DISK` becomes `/dev/vda`. Each VM has a RAM-backed copy-on-write view, so writes currently last only until reset.
   - **Console:** `hvc0`, for output.
-  - **Network:** when several Linux VMs run, their cards share an Ethernet switch inside jos-hv.
+  - **Network:** only NICs explicitly assigned by `net` lines in `\EFI\JUANITOS\VMS` are exposed. They attach to a policy-enforcing switch with isolated ports by default. The allowed Ethernet adjacencies are app ↔ firewall-app, firewall-net ↔ net-firewall, and net-upstream ↔ upstream, and every pair must also share a segment ID. Known unicast, unknown unicast, ARP, multicast and broadcast all use the same policy. Guest MACs are pinned; a role/segment change flushes queues and learned routes. There is no dom0 network interface.
+
+  For example, this declares one app, one firewall with two NICs, one net qube with two NICs, and an upstream endpoint:
+
+  ```text
+  vms 3
+  net 0 0 0 app 1 02:00:00:00:00:10
+  net 1 1 0 firewall-app 1 02:00:00:00:00:11
+  net 1 2 1 firewall-net 2 02:00:00:00:00:12
+  net 2 3 0 net-firewall 2 02:00:00:00:00:13
+  net 2 4 1 net-upstream 3 02:00:00:00:00:14
+  net external 5 3
+  ```
+
+  The hypervisor controls only Ethernet adjacency. The firewall and net guests must perform IP forwarding, connection tracking and NAT themselves. `Hub::send_external` / `Hub::receive_external` are the checked boundary for an upstream backend; this build does not yet attach a physical or host-user-network backend to it, so the example topology is policy configuration, not internet connectivity.
 - FreeBSD currently uses its preloaded `MFSROOT` image as the root disk. It has no virtio-mmio driver in GENERIC, and jos-hv has no PCI bus yet.
 
 Each VM still has one virtual CPU. There is no PCI, HPET or persistent host disk yet.
@@ -63,7 +77,7 @@ tools/uefi-test.sh hv-smp             # four built-in guests
 tools/uefi-test.sh hv-linux           # Linux to userland, using its APICs
 tools/uefi-test.sh hv-linux-smp       # four Linux VMs
 tools/uefi-test.sh hv-linux-disk      # ext4 read, write and read-back
-tools/uefi-test.sh hv-linux-net       # two VMs ping each other
+tools/uefi-test.sh hv-linux-net       # two app-role VMs boot, but cannot reach each other
 tools/uefi-test.sh hv-freebsd         # FreeBSD to userland and ACPI power-off
 tools/uefi-test.sh hv-sched           # eight VMs on two CPUs
 tools/uefi-test.sh hv-linux-sched     # four Linux VMs on two CPUs
@@ -106,4 +120,5 @@ On `x86_64-unknown-uefi`, `extern "C"` uses the Microsoft ABI. Hand-written entr
 - Run the Intel and Mac paths on real hardware.
 - Persistent disks and a PCI bus with virtio-pci, including for FreeBSD.
 - More than one virtual CPU per VM.
-- Network isolation between qubes, then the qubes themselves on `jos-hv`.
+- Attach an upstream network backend to the hypervisor's external-port API, and boot firewall/net qubes that route and filter traffic.
+- Add multi-NIC guest tests for forwarding across the full app → sys-firewall → sys-net chain (PCI/virtio-pci integration is still in progress).

@@ -23,8 +23,8 @@
 //! - the built-in real-to-long-mode guest of [`vm::guest`].
 //!
 //! A Linux VM also gets virtio devices ([`devices`]): a disk if the
-//! volume has `\EFI\JUANITOS\GUEST\DISK`, a console, and a network card
-//! on a switch shared with the other VMs.
+//! volume has `\EFI\JUANITOS\GUEST\DISK`, a console, and only the
+//! network interfaces explicitly assigned in `\EFI\JUANITOS\VMS`.
 //!
 //! Every VM runs its own copy of it, as far as memory goes. The kernel
 //! relays the guests' consoles, reports how each ended on the screen and
@@ -54,7 +54,7 @@ extern crate alloc;
 mod arch;
 mod console;
 mod cpu;
-mod devices;
+pub mod devices;
 mod fb;
 mod heap;
 mod mem;
@@ -546,7 +546,29 @@ fn run() -> bool {
     };
     let mut jobs: Vec<Job> = Vec::new();
     let count = config.vms.unwrap_or(1 + others.len());
-    let hub = (linux && count > 1).then(|| devices::Hub::new(count));
+    let network = config.network();
+    if network
+        .iter()
+        .any(|port| port.vm.is_some_and(|vm| vm >= count))
+    {
+        println!("Network: a configured port names a VM outside 0..{count}");
+        return false;
+    }
+    if !linux && network.iter().any(|port| port.vm.is_some()) {
+        println!("Network: guest interfaces require a Linux guest with virtio-net support");
+        return false;
+    }
+    let hub = if network.is_empty() {
+        None
+    } else {
+        match devices::Hub::new(network) {
+            Ok(hub) => Some(hub),
+            Err(error) => {
+                println!("Network: {error}");
+                return false;
+            }
+        }
+    };
     for i in 0..count {
         let frames = match pm.carve(vms::VM_FRAMES) {
             Ok(frames) => frames,
@@ -556,7 +578,7 @@ fn run() -> bool {
             }
         };
         let devices = if linux {
-            devices::for_vm(&mut pm, i, disk, hub)
+            devices::for_vm(&mut pm, i, disk, network, hub)
         } else {
             Ok(jos_hv::virtio::Devices::new())
         };

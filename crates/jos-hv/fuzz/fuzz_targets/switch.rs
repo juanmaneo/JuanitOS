@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: BSD-3-Clause
-//! The Ethernet switch between the VMs, fed frames from fuzzed ports and
-//! drained by fuzzed ports. Beyond not panicking, it must never hand a
-//! port a frame no other port sent, never send a frame back where it
-//! came from, keep its inboxes bounded, count exactly what it holds, and
-//! deliver a broadcast to every other port with room.
+//! The policy-enforcing switch, fed frames from fuzzed ports and drained
+//! by fuzzed ports. It must never hand a port a frame no other port sent,
+//! send a frame back where it came from, exceed inbox limits, or deliver a
+//! frame outside the configured app/firewall adjacency.
 
 #![no_main]
 
 use arbitrary::Arbitrary;
+use jos_hv::policy::{PortConfig, PortRole, Segment};
 use jos_hv::switch::{Switch, INBOX};
 use libfuzzer_sys::fuzz_target;
 
 #[derive(Arbitrary, Debug)]
 struct Input {
-    /// Ports, 1 to 8.
+    /// Ports, 2 to 9 (only the first app/firewall pair is configured).
     ports: u8,
     ops: Vec<Op>,
 }
@@ -39,19 +39,59 @@ enum Op {
 }
 
 fn frame(to: Option<u8>, src: u8, payload: &[u8]) -> Vec<u8> {
-    let mut f = match to {
-        Some(n) => vec![2, 0, 0, 0, 0, n],
+    let mut bytes = match to {
+        Some(last) => vec![2, 0, 0, 0, 0, last],
         None => vec![0xff; 6],
     };
-    f.extend_from_slice(&[2, 0, 0, 0, 0, src, 0x08, 0x00]);
-    f.extend_from_slice(payload);
-    f
+    bytes.extend_from_slice(&[2, 0, 0, 0, 0, src, 0x08, 0x00]);
+    bytes.extend_from_slice(payload);
+    bytes
+}
+
+fn expected_recipient(from: usize, frame: &[u8]) -> Option<usize> {
+    if frame.len() < 14 {
+        return None;
+    }
+    let valid_source = match from {
+        0 => frame.get(6..12) == Some(&[2, 0, 0, 0, 0, 0][..]),
+        1 => frame.get(6..12) == Some(&[2, 0, 0, 0, 0, 1][..]),
+        _ => false,
+    };
+    if !valid_source {
+        return None;
+    }
+    let own_mac: &[u8] = if from == 0 {
+        &[2, 0, 0, 0, 0, 0]
+    } else {
+        &[2, 0, 0, 0, 0, 1]
+    };
+    if frame.get(0..6) == Some(own_mac) {
+        None
+    } else if from == 0 {
+        Some(1)
+    } else {
+        Some(0)
+    }
 }
 
 fuzz_target!(|input: Input| {
-    let ports = usize::from(input.ports % 8) + 1;
+    let ports = usize::from(input.ports % 8) + 2;
     let mut switch = Switch::new(ports);
-    // Every frame sent, with its port.
+    assert_eq!(
+        switch.set_port(
+            0,
+            PortConfig::guest(PortRole::App, Segment::new(1), [2, 0, 0, 0, 0, 0]),
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        switch.set_port(
+            1,
+            PortConfig::guest(PortRole::FirewallApp, Segment::new(1), [2, 0, 0, 0, 0, 1]),
+        ),
+        Ok(())
+    );
+
     let mut sent: Vec<(usize, Vec<u8>)> = Vec::new();
     for op in &input.ops {
         let (from, bytes) = match op {
@@ -66,12 +106,13 @@ fuzz_target!(|input: Input| {
                 let port = usize::from(*port % 10);
                 let waiting = switch.waiting(port);
                 match switch.receive(port) {
-                    Some(f) => {
+                    Some(received) => {
                         assert!(waiting > 0);
                         assert_eq!(switch.waiting(port), waiting - 1);
                         assert!(
-                            sent.iter().any(|(p, s)| *p != port && *s == f),
-                            "port {port} got a frame no other port sent"
+                            sent.iter()
+                                .any(|(source, frame)| *source != port && *frame == received),
+                            "port {port} received a frame no other port sent"
                         );
                     }
                     None => assert_eq!(waiting, 0),
@@ -79,22 +120,17 @@ fuzz_target!(|input: Input| {
                 continue;
             }
         };
-        let before: Vec<usize> = (0..ports).map(|p| switch.waiting(p)).collect();
+
+        let before: Vec<usize> = (0..ports).map(|port| switch.waiting(port)).collect();
         switch.send(from, &bytes);
-        let after: Vec<usize> = (0..ports).map(|p| switch.waiting(p)).collect();
-        let ethernet = from < ports && bytes.len() >= 14;
-        for (port, (b, a)) in before.iter().zip(&after).enumerate() {
-            assert!(*a <= INBOX);
-            if !ethernet || port == from {
-                assert_eq!(a, b, "port {port}");
-            } else if bytes.first().is_some_and(|d| d & 1 != 0) {
-                // Broadcast and multicast go everywhere there is room.
-                assert_eq!(*a, (*b + 1).min(INBOX), "port {port}");
-            } else {
-                assert!(*a == *b || *a == *b + 1, "port {port}");
-            }
+        let after: Vec<usize> = (0..ports).map(|port| switch.waiting(port)).collect();
+        let recipient = expected_recipient(from, &bytes);
+        for (port, (old, new)) in before.iter().zip(&after).enumerate() {
+            assert!(*new <= INBOX);
+            let delivered = recipient == Some(port) && *old < INBOX;
+            assert_eq!(*new, *old + usize::from(delivered), "port {port}");
         }
-        if ethernet {
+        if bytes.len() >= 14 {
             sent.push((from, bytes));
         }
     }

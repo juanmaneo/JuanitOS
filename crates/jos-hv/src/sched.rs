@@ -43,6 +43,8 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::policy::{parse_mac, PortConfig, PortRole, Segment, MAX_PORTS};
+
 /// The weight of a VM nobody gave one.
 pub const DEFAULT_WEIGHT: u32 = 256;
 /// The largest weight (Xen's range: 1 to 65535).
@@ -463,19 +465,38 @@ impl Scheduler {
     }
 }
 
+/// A configured network switch port. `vm: None` means the port is an
+/// upstream endpoint managed by a host-side network backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetworkPort {
+    pub vm: Option<usize>,
+    pub switch_port: usize,
+    pub device: usize,
+    pub config: PortConfig,
+}
+
 /// The boot volume's VM configuration, `\EFI\JUANITOS\VMS`: one setting
 /// per line, `#` starts a comment.
 ///
 /// ```text
-/// vms 8          # how many VMs (default: one per processor)
-/// slice 10       # the time slice, in milliseconds (default 10)
-/// weight 0 512   # VM 0 gets twice the default share (256)
+/// vms 4
+/// net 0 0 0 app 1 02:00:00:00:00:10
+/// net 1 0 0 firewall-app 1 02:00:00:00:00:11
+/// net 2 0 0 firewall-net 2 02:00:00:00:00:12
+/// net 3 0 0 net-firewall 2 02:00:00:00:00:13
+/// net 3 1 0 net-upstream 3 02:00:00:00:00:14
+/// net external 2 3
 /// ```
+///
+/// Guest `net` lines name the VM, switch-port ID, guest NIC number, role,
+/// segment and pinned MAC. External lines name the switch port and segment.
+/// Networking is disabled unless at least one `net` line is present.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub vms: Option<usize>,
     pub slice_ms: u64,
     weights: Vec<(usize, u32)>,
+    network: Vec<NetworkPort>,
 }
 
 impl Default for Config {
@@ -484,6 +505,7 @@ impl Default for Config {
             vms: None,
             slice_ms: DEFAULT_SLICE_MS,
             weights: Vec::new(),
+            network: Vec::new(),
         }
     }
 }
@@ -535,9 +557,77 @@ impl Config {
                 self.weights.retain(|(v, _)| *v != vm);
                 self.weights.push((vm, w));
             }
+            ["net", "external", switch_port, segment] => {
+                let switch_port = Self::switch_port(switch_port)?;
+                let segment = Self::network_segment(segment)?;
+                self.replace_network(NetworkPort {
+                    vm: None,
+                    switch_port,
+                    device: 0,
+                    config: PortConfig::external(segment),
+                });
+            }
+            ["net", vm, switch_port, device, role, segment, mac] => {
+                let vm: usize = vm.parse().map_err(|_| "not a number")?;
+                if vm >= MAX_VMS {
+                    return Err("VM numbers are 0 to 63");
+                }
+                let switch_port = Self::switch_port(switch_port)?;
+                let device: usize = device.parse().map_err(|_| "not a number")?;
+                if device >= MAX_PORTS {
+                    return Err("guest NIC numbers are 0 to 63");
+                }
+                let role = PortRole::parse(role).ok_or("unknown network role")?;
+                let segment = Self::network_segment(segment)?;
+                let mac = parse_mac(mac).ok_or("invalid MAC address")?;
+                self.set_network(NetworkPort {
+                    vm: Some(vm),
+                    switch_port,
+                    device,
+                    config: PortConfig::guest(role, segment, mac),
+                })?;
+            }
             _ => return Err("not a setting"),
         }
         Ok(())
+    }
+
+    fn switch_port(text: &str) -> Result<usize, &'static str> {
+        let port: usize = text.parse().map_err(|_| "not a number")?;
+        if port >= MAX_PORTS {
+            return Err("switch ports are 0 to 63");
+        }
+        Ok(port)
+    }
+
+    fn network_segment(text: &str) -> Result<Segment, &'static str> {
+        let segment: u8 = text.parse().map_err(|_| "not a number")?;
+        Ok(Segment::new(segment))
+    }
+
+    fn set_network(&mut self, network: NetworkPort) -> Result<(), &'static str> {
+        if network.vm.is_some()
+            && self.network.iter().any(|current| {
+                current.switch_port != network.switch_port
+                    && current.vm == network.vm
+                    && current.device == network.device
+            })
+        {
+            return Err("guest NIC is already assigned to a switch port");
+        }
+        self.replace_network(network);
+        Ok(())
+    }
+
+    fn replace_network(&mut self, network: NetworkPort) {
+        self.network
+            .retain(|current| current.switch_port != network.switch_port);
+        self.network.push(network);
+    }
+
+    /// Explicit network switch ports, in configuration order.
+    pub fn network(&self) -> &[NetworkPort] {
+        &self.network
     }
 
     /// VM `vm`'s weight.
@@ -960,5 +1050,97 @@ mod tests {
         );
         assert_eq!(problems[10], "line 11: not a setting: frobnicate");
         assert_eq!(problems[12], "line 13: VM numbers are 0 to 63: weight 64 5");
+    }
+
+    #[test]
+    fn network_ports_parse_replace_and_validate() {
+        let text = "net 0 0 0 app 1 02:00:00:00:00:10\n\
+                    net external 2 3\n\
+                    net 1 1 0 firewall-app 1 02:00:00:00:00:11\n\
+                    net 0 0 0 app 4 02:00:00:00:00:20\n";
+        let (config, problems) = Config::parse(text);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(config.network().len(), 3);
+        assert_eq!(
+            config.network().get(2),
+            Some(&NetworkPort {
+                vm: Some(0),
+                switch_port: 0,
+                device: 0,
+                config: PortConfig::guest(PortRole::App, Segment::new(4), [2, 0, 0, 0, 0, 0x20],),
+            })
+        );
+        assert_eq!(
+            config.network().get(1),
+            Some(&NetworkPort {
+                vm: Some(1),
+                switch_port: 1,
+                device: 0,
+                config: PortConfig::guest(
+                    PortRole::FirewallApp,
+                    Segment::new(1),
+                    [2, 0, 0, 0, 0, 0x11],
+                ),
+            })
+        );
+        assert_eq!(
+            config.network().first(),
+            Some(&NetworkPort {
+                vm: None,
+                switch_port: 2,
+                device: 0,
+                config: PortConfig::external(Segment::new(3)),
+            })
+        );
+
+        let invalid = "net x 0 0 app 1 02:00:00:00:00:10\n\
+                        net 64 0 0 app 1 02:00:00:00:00:10\n\
+                        net 0 x 0 app 1 02:00:00:00:00:10\n\
+                        net 0 64 0 app 1 02:00:00:00:00:10\n\
+                        net 0 0 x app 1 02:00:00:00:00:10\n\
+                        net 0 0 64 app 1 02:00:00:00:00:10\n\
+                        net 0 0 0 unknown 1 02:00:00:00:00:10\n\
+                        net 0 0 0 app x 02:00:00:00:00:10\n\
+                        net 0 0 0 app 256 02:00:00:00:00:10\n\
+                        net 0 0 0 app 1 invalid\n\
+                        net 0 0 0 app 1 02:00:00:00:00:10\n\
+                        net 0 1 0 app 1 02:00:00:00:00:11\n\
+                        net external x 1\n\
+                        net external 64 1\n\
+                        net external 0 x\n\
+                        net 0 0 0 app\n";
+        let (config, problems) = Config::parse(invalid);
+        assert_eq!(config.network().len(), 1);
+        assert_eq!(problems.len(), 15, "{problems:?}");
+        assert_eq!(
+            problems[0],
+            "line 1: not a number: net x 0 0 app 1 02:00:00:00:00:10"
+        );
+        assert_eq!(
+            problems[1],
+            "line 2: VM numbers are 0 to 63: net 64 0 0 app 1 02:00:00:00:00:10"
+        );
+        assert_eq!(
+            problems[3],
+            "line 4: switch ports are 0 to 63: net 0 64 0 app 1 02:00:00:00:00:10"
+        );
+        assert_eq!(
+            problems[5],
+            "line 6: guest NIC numbers are 0 to 63: net 0 0 64 app 1 02:00:00:00:00:10"
+        );
+        assert_eq!(
+            problems[6],
+            "line 7: unknown network role: net 0 0 0 unknown 1 02:00:00:00:00:10"
+        );
+        assert_eq!(
+            problems[9],
+            "line 10: invalid MAC address: net 0 0 0 app 1 invalid"
+        );
+        assert_eq!(problems[10], "line 12: guest NIC is already assigned to a switch port: net 0 1 0 app 1 02:00:00:00:00:11");
+        assert_eq!(
+            problems[12],
+            "line 14: switch ports are 0 to 63: net external 64 1"
+        );
+        assert_eq!(problems[14], "line 16: not a setting: net 0 0 0 app");
     }
 }

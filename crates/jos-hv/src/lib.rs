@@ -38,7 +38,8 @@
 //!   DSDT the guest finds);
 //! - [`pci`]: PCI configuration mechanism #1, standard headers and BARs;
 //! - [`virtio`]: virtio devices on MMIO and PCI transports (disk, console,
-//!   network card), and [`switch`], the Ethernet switch between VMs;
+//!   network card), [`policy`] and [`switch`], the isolated Ethernet
+//!   segments between qube interfaces;
 //! - [`shadow`]: shadow page tables, for CPUs without EPT or NPT;
 //! - [`guest_io`]: the guest's serial output, line by line;
 //! - [`stats`]: counting VM exits for the summary at the end;
@@ -79,6 +80,7 @@ pub mod pic;
 pub mod pit;
 pub mod platform;
 pub mod pm;
+pub mod policy;
 pub mod rtc;
 pub mod sched;
 pub mod seg;
