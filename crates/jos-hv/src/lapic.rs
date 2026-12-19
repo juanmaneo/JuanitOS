@@ -281,6 +281,11 @@ impl Lapic {
         lapic
     }
 
+    /// Reset this processor's local APIC after an asserted INIT IPI.
+    pub(crate) fn reset_for_init(&mut self) {
+        self.reset();
+    }
+
     /// Every register to its reset value (the ID and base stay).
     fn reset(&mut self) {
         *self = Lapic {
@@ -929,6 +934,28 @@ mod tests {
         // Disabling again from disabled changes nothing more.
         assert!(a.set_base_msr(0));
         assert!(a.set_base_msr(0));
+        assert_eq!(a.next_event(), None);
+    }
+
+    #[test]
+    fn init_resets_local_apic_state_without_changing_identity() {
+        let mut a = Lapic::new(2, HZ);
+        a.write(SVR, 0x1ff, 0);
+        a.write(TPR, 0x50, 0);
+        a.receive(&fixed(0x60));
+        a.write(LVT_TIMER, 0x40, 0);
+        a.write(TIMER_INITIAL, 100, 0);
+        let base = a.base_msr();
+        assert!(a.next_event().is_some());
+
+        a.reset_for_init();
+
+        assert_eq!(a.id(), 2);
+        assert_eq!(a.base_msr(), base);
+        assert_eq!(a.read(TPR, 0), 0);
+        assert_eq!(a.read(SVR, 0), 0xff);
+        assert_eq!(a.read(LVT_TIMER, 0), LVT_MASKED);
+        assert_eq!(a.pending(), None);
         assert_eq!(a.next_event(), None);
     }
 

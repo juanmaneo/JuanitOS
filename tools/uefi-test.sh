@@ -24,6 +24,8 @@
 #   tools/uefi-test.sh hv-linux-shot [K] # same without the exit device, to capture the screen
 #                                      # (RUN_SMP=4 RUN_MEM=2048 for four VMs)
 #   tools/uefi-test.sh hv-linux-smp [K]  # same on 4 CPUs: four Linux VMs at once
+#   tools/uefi-test.sh hv-linux-vcpu [K] # one Linux VM with four concurrently running vCPUs
+#   tools/uefi-test.sh hv-freebsd-vcpu [K] # one FreeBSD VM with two concurrently running vCPUs
 #   tools/uefi-test.sh hv-linux-shadow [K] # hv-linux with shadow paging (-cpu host,-npt)
 #   tools/uefi-test.sh hv-linux-sched [K] # four Linux VMs sharing 2 CPUs
 #   tools/uefi-test.sh hv-linux-disk [K] # same with an ext4 image (mke2fs) as the VM's
@@ -371,7 +373,7 @@ mac)
 	grep -q 'guest> Hello from a real-mode guest' "$log" || \
 		{ echo "mac: the guest did not run"; exit 1; }
 	echo "mac: CoreServices/boot.efi (jos-boot) chain-loaded EFI/FREEBSD/LOADER.EFI" ;;
-hv-linux|hv-linux-shot|hv-linux-smp|hv-linux-shadow|hv-linux-sched|hv-linux-disk|hv-linux-net)
+hv-linux|hv-linux-shot|hv-linux-smp|hv-linux-vcpu|hv-linux-shadow|hv-linux-sched|hv-linux-disk|hv-linux-net)
 	mode=$1
 	[ -w /dev/kvm ] || { echo "$mode needs KVM (/dev/kvm)"; exit 1; }
 	[ -f "$uefi/jos-hv.efi" ] || build
@@ -382,14 +384,14 @@ hv-linux|hv-linux-shot|hv-linux-smp|hv-linux-shadow|hv-linux-sched|hv-linux-disk
 	root="$out/hv-linux-root"
 	rm -rf "$root"
 	mkdir -p "$root/dev" "$root/proc"
-	musl-gcc -static -Os -s -o "$root/init" "$here/tools/hv-linux/init.c"
+	musl-gcc -D_GNU_SOURCE -static -Os -s -o "$root/init" "$here/tools/hv-linux/init.c"
 	linux_modules "$kernel" "$root/modules"
 	(cd "$root" && find . | cpio -o -H newc -R 0:0 --quiet | gzip -9) > "$out/INITRD"
 	# The kernel's informational messages show which timers and
 	# interrupt controllers it found (one VM's: four would crowd the
 	# serial line).
 	verbose=loglevel=7
-	case $mode in hv-linux-smp|hv-linux-sched) verbose= ;; esac
+	case $mode in hv-linux-smp|hv-linux-vcpu|hv-linux-sched) verbose= ;; esac
 	set -- "$uefi/jos-hv.efi=EFI/BOOT/BOOTX64.EFI" \
 		"$kernel=EFI/JUANITOS/GUEST/VMLINUZ" \
 		"$out/INITRD=EFI/JUANITOS/GUEST/INITRD" \
@@ -405,6 +407,11 @@ hv-linux|hv-linux-shot|hv-linux-smp|hv-linux-shadow|hv-linux-sched|hv-linux-disk
 	fi
 	if [ "$mode" = hv-linux-net ]; then
 		verbose=jostest=net
+	fi
+	if [ "$mode" = hv-linux-vcpu ]; then
+		verbose=jostest=vcpu
+		printf 'vcpus 4\n' > "$out/VMS"
+		set -- "$@" "$out/VMS=EFI/JUANITOS/VMS"
 	fi
 	if [ "$mode" = hv-linux-net ]; then
 		printf 'vms 2\nnet 0 0 0 app 1 02:6a:6f:73:00:00\nnet 1 1 0 app 1 02:6a:6f:73:00:01\n' > "$out/VMS"
@@ -434,6 +441,19 @@ hv-linux|hv-linux-shot|hv-linux-smp|hv-linux-shadow|hv-linux-sched|hv-linux-disk
 	echo "$mode: $kernel"
 	if [ "$mode" = hv-linux-shot ]; then
 		RUN_MEM=${RUN_MEM:-1024} run hv-linux-shot 60 -drive format=raw,file="$out/hv-linux.img"
+		exit 0
+	fi
+	if [ "$mode" = hv-linux-vcpu ]; then
+		RUN_SMP=4 RUN_MEM=2048 run hv-linux-vcpu 180 -drive format=raw,file="$out/hv-linux.img" \
+			-device isa-debug-exit,iobase=0xf4,iosize=0x04
+		[ "$qemu_status" -eq 33 ] || { echo "hv-linux-vcpu: kernel reported failure (qemu exit $qemu_status)"; exit 1; }
+		grep -q '^Scheduler: 4 vCPU(s) on 4 processor(s)' "$log" || \
+			{ echo "hv-linux-vcpu: one VM did not schedule four vCPUs on four processors"; exit 1; }
+		grep -qF 'SMP: online=4 workers=2 executed on guest CPUs 0 and 1' "$log" || \
+			{ echo "hv-linux-vcpu: Linux did not execute workers on guest CPUs 0 and 1"; exit 1; }
+		grep -Eq '^Guest guest: peak concurrent vCPU execution: [234]' "$log" || \
+			{ echo "hv-linux-vcpu: hypervisor did not observe overlapping vCPU run calls"; exit 1; }
+		echo "hv-linux-vcpu: one Linux guest booted with four vCPUs; two pinned workers ran on CPUs 0 and 1, and vCPU run calls overlapped"
 		exit 0
 	fi
 	if [ "$mode" = hv-linux-smp ]; then
@@ -501,8 +521,9 @@ hv-linux|hv-linux-shot|hv-linux-smp|hv-linux-shadow|hv-linux-sched|hv-linux-disk
 		grep -q "guest> .*$found" "$log" || { echo "$mode: no '$found' in the kernel log"; exit 1; }
 	done
 	echo "$mode: Linux booted to userspace on its APICs and halted" ;;
-hv-freebsd)
-	[ -w /dev/kvm ] || { echo "hv-freebsd needs KVM (/dev/kvm)"; exit 1; }
+hv-freebsd|hv-freebsd-vcpu)
+	mode=$1
+	[ -w /dev/kvm ] || { echo "$mode needs KVM (/dev/kvm)"; exit 1; }
 	[ -f "$uefi/jos-hv.efi" ] || build
 	kernel=${2:-$work/freebsd/boot/kernel/kernel}
 	[ -f "$kernel" ] || "$here/tools/fetch-freebsd.sh" kernel
@@ -511,26 +532,54 @@ hv-freebsd)
 	# The kernel environment, as /boot/loader.conf would set it.
 	conf="$out/LOADER.CONF"
 	printf '%s\n' 'boot_verbose="YES"' 'kern.panic_reboot_wait_time="0"' > "$conf"
-	fat_image "$out/hv-freebsd.img" 96 \
-		"$uefi/jos-hv.efi=EFI/BOOT/BOOTX64.EFI" \
-		"$kernel=EFI/JUANITOS/GUEST/KERNEL" \
-		"$conf=EFI/JUANITOS/GUEST/LOADER.CONF" \
-		"$out/hv-freebsd-root.iso=EFI/JUANITOS/GUEST/MFSROOT"
-	echo "hv-freebsd: $kernel"
-	RUN_MEM=1024 run hv-freebsd 90 -drive format=raw,file="$out/hv-freebsd.img" \
-		-device isa-debug-exit,iobase=0xf4,iosize=0x04
+	if [ "$mode" = hv-freebsd-vcpu ]; then
+		printf 'vcpus 2\n' > "$out/VMS"
+		fat_image "$out/hv-freebsd.img" 96 \
+			"$uefi/jos-hv.efi=EFI/BOOT/BOOTX64.EFI" \
+			"$kernel=EFI/JUANITOS/GUEST/KERNEL" \
+			"$conf=EFI/JUANITOS/GUEST/LOADER.CONF" \
+			"$out/hv-freebsd-root.iso=EFI/JUANITOS/GUEST/MFSROOT" \
+			"$out/VMS=EFI/JUANITOS/VMS"
+	else
+		fat_image "$out/hv-freebsd.img" 96 \
+			"$uefi/jos-hv.efi=EFI/BOOT/BOOTX64.EFI" \
+			"$kernel=EFI/JUANITOS/GUEST/KERNEL" \
+			"$conf=EFI/JUANITOS/GUEST/LOADER.CONF" \
+			"$out/hv-freebsd-root.iso=EFI/JUANITOS/GUEST/MFSROOT"
+	fi
+	echo "$mode: $kernel"
+	if [ "$mode" = hv-freebsd-vcpu ]; then
+		RUN_SMP=2 RUN_MEM=1024 run "$mode" 120 -drive format=raw,file="$out/hv-freebsd.img" \
+			-device isa-debug-exit,iobase=0xf4,iosize=0x04
+	else
+		RUN_MEM=1024 run "$mode" 90 -drive format=raw,file="$out/hv-freebsd.img" \
+			-device isa-debug-exit,iobase=0xf4,iosize=0x04
+	fi
 	# Milestones, in boot order: the kernel's first words, its view of
 	# the CPU and memory, the APICs and timers from ACPI, the root file
 	# system, userland (/etc/rc), and the ACPI power-off.
-	for want in 'guest> Copyright (c) 1992-' 'guest> CPU: ' 'guest> real memory  = ' \
-		'guest> ioapic0 <Version 1.1> irqs 0-23' 'guest> Timecounter "ACPI-fast"' \
-		'guest> Trying to mount root from cd9660:/dev/md0' \
-		'guest> JuanitOS: FreeBSD userland is up' 'guest: powered off after'; do
-		grep -qF "$want" "$log" || { echo "hv-freebsd: no '$want' on the console"; exit 1; }
+	for want in 'Copyright (c) 1992-' 'CPU: ' 'real memory  = ' \
+		'ioapic0 <Version 1.1> irqs 0-23' 'Timecounter "ACPI-fast"' \
+		'Trying to mount root from cd9660:/dev/md0' \
+		'JuanitOS: FreeBSD userland is up' 'powered off after'; do
+		grep -qF "$want" "$log" || { echo "$mode: no '$want' on the console"; exit 1; }
 	done
-	[ "$qemu_status" -eq 33 ] || { echo "hv-freebsd: jos-hv reported failure (qemu exit $qemu_status)"; exit 1; }
-	grep '^guest> JuanitOS: ' "$log"
-	echo "hv-freebsd: FreeBSD booted to userland and powered off" ;;
+	[ "$qemu_status" -eq 33 ] || { echo "$mode: jos-hv reported failure (qemu exit $qemu_status)"; exit 1; }
+	if [ "$mode" = hv-freebsd-vcpu ]; then
+		grep -qF 'Scheduler: 2 vCPU(s) on 2 processor(s)' "$log" || \
+			{ echo "$mode: one VM did not schedule two vCPUs on two processors"; exit 1; }
+		grep -qF 'MADT: Found CPU APIC ID 1 ACPI ID 1: enabled' "$log" || \
+			{ echo "$mode: FreeBSD did not enumerate its second MADT CPU"; exit 1; }
+		grep -qF 'SMP: AP CPU #1 Launched!' "$log" || \
+			{ echo "$mode: FreeBSD did not launch its second processor"; exit 1; }
+		grep -qF 'JuanitOS: FreeBSD 15.1-RELEASE amd64, 2 CPU,' "$log" || \
+			{ echo "$mode: FreeBSD userland did not report two online CPUs"; exit 1; }
+		grep -F 'JuanitOS: FreeBSD ' "$log"
+		echo "$mode: one FreeBSD guest booted with two CPUs and powered off"
+	else
+		grep -F 'JuanitOS: FreeBSD ' "$log"
+		echo "$mode: FreeBSD booted to userland and powered off"
+	fi ;;
 *)
 	sed -n 2,38p "$0"; exit 2 ;;
 esac

@@ -33,13 +33,16 @@ pub mod vmx;
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
-use jos_hv::cpuid::{guest_view, Regs};
+use jos_hv::cpuid::{guest_view_smp, Regs};
 use jos_hv::decode::IoAccess;
+use jos_hv::interrupts::Notification;
 use jos_hv::layout::{self, PAGE, PAGE_2M};
 use jos_hv::mmio::{self, Access};
 use jos_hv::msr::{Answer, VirtualMsrs};
 use jos_hv::platform::{Effect, Platform};
+use jos_hv::seg::StartState;
 use jos_hv::stats::ExitStats;
 use jos_hv::virtio::GuestRam;
 use jos_hv::walk::{self, GuestPhys, Paging};
@@ -49,6 +52,7 @@ use crate::arch::timer::Timer;
 use crate::cpu;
 use crate::mem::{self, PhysMemory};
 use crate::println;
+use crate::sync::SpinLock;
 use crate::vm::host::HostCpu;
 
 /// Can this processor run guests? What was found, for the log. Run on
@@ -183,9 +187,14 @@ pub trait Vcpu {
     /// `rdmsr` (`write` is `None`) or `wrmsr` of an MSR whose state the
     /// vendor keeps (EFER, PAT).
     fn msr(&mut self, msr: u32, write: Option<u64>) -> Result<MsrAccess, String>;
+    /// Reset architectural state for INIT or SIPI. Called only while this
+    /// vCPU is loaded on its owning host processor.
+    fn reset(&mut self, start: &StartState) -> Result<(), String>;
     /// Deliver exception `vector` at the next entry, instead of letting
     /// the instruction that exited complete.
     fn inject_exception(&mut self, vector: u8, error: Option<u32>) -> Result<(), String>;
+    /// Queue an NMI for the next guest entry.
+    fn inject_nmi(&mut self) -> Result<(), String>;
     /// Is RFLAGS.IF set?
     fn interrupts_enabled(&self) -> bool;
     /// Can an external interrupt be delivered at the next entry: IF set,
@@ -384,6 +393,9 @@ pub enum Outcome {
 pub enum Stop {
     /// Its time was up; it can go on.
     Preempted,
+    /// The shared interrupt controller routed CPU events that the caller
+    /// must dispatch after dropping the Platform lock.
+    Notifications(Vec<Notification>),
     /// `hlt` with interrupts enabled: nothing to do before TSC value
     /// `.0`, when a device of its raises an interrupt.
     Blocked(u64),
@@ -399,15 +411,16 @@ fn prepare_entry(
     platform: &mut Platform,
     timer: &mut Timer,
     until: u64,
+    cpu: usize,
 ) -> Result<(), String> {
     platform.update(cpu::rdtsc());
-    if platform.interrupt_pending() && vcpu.ready_for_interrupt() {
-        if let Some(vector) = platform.acknowledge() {
+    if platform.interrupt_pending_for(cpu) && vcpu.ready_for_interrupt() {
+        if let Some(vector) = platform.acknowledge_for(cpu) {
             vcpu.inject_interrupt(vector)?;
         }
     }
-    vcpu.set_interrupt_window_exit(platform.interrupt_pending())?;
-    let deadline = platform.next_event().map_or(until, |t| t.min(until));
+    vcpu.set_interrupt_window_exit(platform.interrupt_pending_for(cpu))?;
+    let deadline = platform.next_event_for(cpu).map_or(until, |t| t.min(until));
     timer.arm((deadline != u64::MAX).then_some(deadline));
     Ok(())
 }
@@ -430,13 +443,14 @@ fn wait_for_interrupt(
     label: &str,
     platform: &mut Platform,
     ram: &mut GuestMemory,
+    cpu: usize,
 ) -> Result<Option<u64>, String> {
     platform.update(cpu::rdtsc());
     service_devices(label, platform, ram);
-    if platform.interrupt_pending() {
+    if platform.interrupt_pending_for(cpu) {
         return Ok(None);
     }
-    match platform.next_event() {
+    match platform.next_event_for(cpu) {
         Some(deadline) => Ok(Some(deadline)),
         None => Err(String::from(
             "the guest waits for an interrupt no device will raise",
@@ -466,6 +480,7 @@ fn write_gpr(vcpu: &mut dyn Vcpu, n: u8, value: u64) -> Result<(), String> {
 /// decode it, let the platform answer, move the guest past it.
 fn handle_mmio(
     vcpu: &mut dyn Vcpu,
+    cpu: usize,
     gpa: u64,
     memory: &GuestMemory,
     platform: &mut Platform,
@@ -488,7 +503,7 @@ fn handle_mmio(
             dst_size,
             sign,
         } => {
-            let value = platform.mmio_read(gpa, size, cpu::rdtsc());
+            let value = platform.mmio_read_for(cpu, gpa, size, cpu::rdtsc());
             let full = read_gpr(vcpu, dst.index);
             write_gpr(
                 vcpu,
@@ -498,23 +513,25 @@ fn handle_mmio(
         }
         Access::WriteReg { src, size } => {
             let value = mmio::reg_value(read_gpr(vcpu, src.index), src, size);
-            platform.mmio_write(gpa, size, value, cpu::rdtsc());
+            platform.mmio_write_for(cpu, gpa, size, value, cpu::rdtsc());
         }
-        Access::WriteImm { value, size } => platform.mmio_write(gpa, size, value, cpu::rdtsc()),
+        Access::WriteImm { value, size } => {
+            platform.mmio_write_for(cpu, gpa, size, value, cpu::rdtsc())
+        }
         Access::Alu {
             op,
             size,
             other,
             to_memory,
         } => {
-            let mem = platform.mmio_read(gpa, size, cpu::rdtsc());
+            let mem = platform.mmio_read_for(cpu, gpa, size, cpu::rdtsc());
             let reg_full = match other {
                 mmio::Operand::Reg(r) => read_gpr(vcpu, r.index),
                 mmio::Operand::Imm(_) => 0,
             };
             let effect = mmio::alu_effect(op, size, other, to_memory, mem, reg_full);
             if let Some(value) = effect.memory {
-                platform.mmio_write(gpa, size, value, cpu::rdtsc());
+                platform.mmio_write_for(cpu, gpa, size, value, cpu::rdtsc());
             }
             if let Some((index, value)) = effect.register {
                 write_gpr(vcpu, index, value)?;
@@ -524,6 +541,37 @@ fn handle_mmio(
         }
     }
     vcpu.advance(u64::from(insn.len))
+}
+
+/// Guest RAM and devices shared by the guest's vCPUs. The lock protects
+/// only hypervisor-side service; it is never held across a guest entry.
+pub struct GuestShared {
+    pub label: String,
+    pub memory: GuestMemory,
+    pub(crate) platform: SpinLock<Platform>,
+    pub(crate) active_vcpus: AtomicUsize,
+    pub(crate) peak_vcpus: AtomicUsize,
+}
+
+impl GuestShared {
+    pub(crate) fn enter_vcpu(&self) {
+        let active = self.active_vcpus.fetch_add(1, Ordering::AcqRel) + 1;
+        self.peak_vcpus.fetch_max(active, Ordering::AcqRel);
+    }
+
+    pub(crate) fn leave_vcpu(&self) {
+        self.active_vcpus.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn peak_concurrent_vcpus(&self) -> usize {
+        self.peak_vcpus.load(Ordering::Acquire)
+    }
+}
+
+/// The guest-visible processor topology for one vCPU.
+pub struct GuestTopology {
+    pub index: usize,
+    pub cpus: usize,
 }
 
 /// The processor's time a guest gets: its timer, and the TSC value it
@@ -539,25 +587,36 @@ pub struct Slice<'a> {
 pub fn run_guest(
     label: &str,
     vcpu: &mut dyn Vcpu,
-    memory: &GuestMemory,
     stats: &mut ExitStats,
-    platform: &mut Platform,
+    shared: &GuestShared,
     msrs: &mut VirtualMsrs,
+    topology: GuestTopology,
     slice: Slice,
 ) -> Stop {
     let Slice { timer, until } = slice;
-    let mut ram = *memory;
     let outcome = loop {
-        service_devices(label, platform, &mut ram);
-        if let Err(e) = prepare_entry(vcpu, platform, timer, until) {
-            break Outcome::Stopped(e);
+        let notifications = {
+            let mut platform = shared.platform.lock();
+            let mut ram = shared.memory;
+            service_devices(label, &mut platform, &mut ram);
+            if let Err(e) = prepare_entry(vcpu, &mut platform, timer, until, topology.index) {
+                break Outcome::Stopped(e);
+            }
+            platform.take_notifications()
+        };
+        if !notifications.is_empty() {
+            return Stop::Notifications(notifications);
         }
-        let exit = match vcpu.run() {
+        shared.enter_vcpu();
+        let result = vcpu.run();
+        shared.leave_vcpu();
+        let exit = match result {
             Ok(exit) => exit,
             Err(e) => break Outcome::Stopped(e),
         };
         stats.record(exit.code, exit.name);
 
+        let mut blocked = None;
         let step = match exit.kind {
             ExitKind::Cpuid => {
                 let osxsave = vcpu.osxsave();
@@ -565,7 +624,14 @@ pub fn run_guest(
                 let regs = vcpu.regs();
                 let leaf = regs.rax as u32;
                 let sub = regs.rcx as u32;
-                let g: Regs = guest_view(leaf, sub, cpu::cpuid(leaf, sub), osxsave);
+                let g: Regs = guest_view_smp(
+                    leaf,
+                    sub,
+                    cpu::cpuid(leaf, sub),
+                    osxsave,
+                    topology.index as u32,
+                    topology.cpus,
+                );
                 let g = jos_hv::shadow::cpuid(leaf, g, shadow);
                 regs.rax = u64::from(g.eax);
                 regs.rbx = u64::from(g.ebx);
@@ -574,33 +640,49 @@ pub fn run_guest(
                 vcpu.skip_instruction()
             }
             ExitKind::Hlt if !vcpu.interrupts_enabled() => break Outcome::Halted,
-            ExitKind::Hlt => match vcpu
-                .skip_instruction()
-                .and_then(|()| wait_for_interrupt(label, platform, &mut ram))
-            {
-                Ok(Some(deadline)) => return Stop::Blocked(deadline),
-                Ok(None) => Ok(()),
-                Err(e) => Err(e),
-            },
-            ExitKind::Io(io) => match handle_io(vcpu.regs(), io, platform) {
-                Ok(Effect::Reset) => break Outcome::Reset,
-                Ok(Effect::PowerOff) => break Outcome::PoweredOff,
-                Ok(Effect::Line(line)) => {
-                    println!("{label}> {line}");
-                    vcpu.skip_instruction()
+            ExitKind::Hlt => {
+                let mut platform = shared.platform.lock();
+                let mut ram = shared.memory;
+                match vcpu
+                    .skip_instruction()
+                    .and_then(|()| wait_for_interrupt(label, &mut platform, &mut ram, topology.index))
+                {
+                    Ok(Some(deadline)) => {
+                        blocked = Some(deadline);
+                        Ok(())
+                    }
+                    Ok(None) => Ok(()),
+                    Err(e) => Err(e),
                 }
-                Ok(Effect::None) => vcpu.skip_instruction(),
-                Err(e) => Err(e),
-            },
-            ExitKind::Msr { write } => handle_msr(vcpu, write, msrs, platform),
-            ExitKind::Mmio { gpa } => handle_mmio(vcpu, gpa, memory, platform),
+            }
+            ExitKind::Io(io) => {
+                let mut platform = shared.platform.lock();
+                match handle_io(vcpu.regs(), io, &mut platform) {
+                    Ok(Effect::Reset) => break Outcome::Reset,
+                    Ok(Effect::PowerOff) => break Outcome::PoweredOff,
+                    Ok(Effect::Line(line)) => {
+                        println!("{label}> {line}");
+                        vcpu.skip_instruction()
+                    }
+                    Ok(Effect::None) => vcpu.skip_instruction(),
+                    Err(e) => Err(e),
+                }
+            }
+            ExitKind::Msr { write } => {
+                let mut platform = shared.platform.lock();
+                handle_msr(vcpu, write, msrs, topology.index, &mut platform)
+            }
+            ExitKind::Mmio { gpa } => {
+                let mut platform = shared.platform.lock();
+                handle_mmio(vcpu, topology.index, gpa, &shared.memory, &mut platform)
+            }
             ExitKind::Interrupt => {
                 // Let the host take it: the IDT acknowledges and counts it.
                 // SAFETY: the kernel's IDT handles every vector.
                 // The handler preserves the general registers; anything
                 // else a sysv64 callee may touch is declared clobbered.
                 unsafe { core::arch::asm!("sti", "nop", "cli", clobber_abi("sysv64")) };
-                Ok(())
+                return Stop::Preempted;
             }
             ExitKind::TripleFault => break Outcome::TripleFault,
             ExitKind::Internal => Ok(()),
@@ -608,6 +690,13 @@ pub fn run_guest(
         };
         if let Err(e) = step {
             break Outcome::Stopped(e);
+        }
+        let notifications = shared.platform.lock().take_notifications();
+        if !notifications.is_empty() {
+            return Stop::Notifications(notifications);
+        }
+        if let Some(deadline) = blocked {
+            return Stop::Blocked(deadline);
         }
         if cpu::rdtsc() >= until {
             return Stop::Preempted;
@@ -637,6 +726,7 @@ fn handle_msr(
     vcpu: &mut dyn Vcpu,
     write: bool,
     msrs: &mut VirtualMsrs,
+    cpu: usize,
     platform: &mut Platform,
 ) -> Result<(), String> {
     let regs = vcpu.regs();
@@ -648,7 +738,7 @@ fn handle_msr(
         MsrAccess::Read(v) => Answer::Read(v),
         MsrAccess::Written => Answer::Written,
         MsrAccess::Fault => Answer::Fault,
-        MsrAccess::NotMine => platform.msr(msr, write, cpu::rdtsc()),
+        MsrAccess::NotMine => platform.msr_for(cpu, msr, write, cpu::rdtsc()),
     };
     let read = match answer {
         Answer::Read(v) => Some(v),

@@ -2,9 +2,9 @@
 //! A guest's floating-point and vector registers (x87, SSE, AVX and
 //! whatever else XSAVE manages) and its XCR0. Neither VMRUN nor a VM
 //! entry or exit switches them: the guest uses the processor's own, and
-//! the kernel (built soft-float) never touches them. That is enough while
-//! a processor runs one VM; when it switches between VMs, the outgoing
-//! one's registers are saved ([`Fpu::save`]) and the incoming one's
+//! the kernel (built soft-float) never touches them. Each vCPU owns its
+//! state; when a processor switches between vCPUs, the outgoing one's
+//! registers are saved ([`Fpu::save`]) and the incoming one's
 //! restored ([`Fpu::load`]).
 //!
 //! With XSAVE, every component the processor has is saved and restored
@@ -59,9 +59,9 @@ fn xgetbv() -> u64 {
     (u64::from(hi) << 32) | u64::from(lo)
 }
 
-/// One VM's registers, while another VM (or none) has the processor.
+/// One vCPU's registers, while another vCPU (or none) has the processor.
 pub struct Fpu {
-    /// The XSAVE or FXSAVE area: page-aligned, in the VM's frames.
+    /// The XSAVE or FXSAVE area: page-aligned, in this vCPU's frames.
     area: u64,
     xsave: bool,
     /// The guest's XCR0.
@@ -91,6 +91,23 @@ impl Fpu {
             xsave,
             xcr0: XCR0_RESET,
         })
+    }
+
+    /// Return the saved state and the current processor to x87 reset.
+    pub fn reset(&mut self) {
+        let bytes = if self.xsave {
+            u64::from(cpu::cpuid(0xd, 0).ecx)
+        } else {
+            512
+        };
+        // SAFETY: the area is owned, aligned, and at least 512 bytes.
+        unsafe {
+            core::ptr::write_bytes(self.area as *mut u8, 0, bytes as usize);
+            core::ptr::write_volatile(self.area as *mut u16, FCW_RESET);
+            core::ptr::write_volatile((self.area + MXCSR_OFFSET) as *mut u32, MXCSR_RESET);
+        }
+        self.xcr0 = XCR0_RESET;
+        self.load();
     }
 
     /// Put the VM's registers on this processor, before it runs here.

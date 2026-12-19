@@ -845,6 +845,20 @@ mod tests {
     }
 
     #[test]
+    fn unknown_pci_identity_uses_generic_class() {
+        let identity = pci_identity(4);
+        assert_eq!(
+            (
+                identity.device,
+                identity.class,
+                identity.subclass,
+                identity.subsystem_device,
+            ),
+            (0x1044, 0xff, 0, 4)
+        );
+    }
+
+    #[test]
     fn ids_capabilities_bar_and_command_decode() {
         let mut devices = device_bus(Box::new(Net::new(
             [2, 0, 0, 0, 0, 1],

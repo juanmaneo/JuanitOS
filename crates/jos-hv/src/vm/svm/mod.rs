@@ -131,6 +131,7 @@ pub struct SvmVcpu {
     exit_code: u64,
     exit_info1: u64,
     exit_info2: u64,
+    nmi_pending: bool,
     /// Shadow paging, without nested paging.
     shadow: Option<SvmShadow>,
 }
@@ -271,12 +272,59 @@ impl SvmVcpu {
             exit_code: 0,
             exit_info1: 0,
             exit_info2: 0,
+            nmi_pending: false,
             shadow,
         };
         if vcpu.shadow.is_some() {
             vcpu.enable_shadow();
         }
         Ok(vcpu)
+    }
+
+    fn reset(&mut self, start: &StartState) -> Result<(), String> {
+        if let Some(shadow) = &mut self.shadow {
+            shadow.reset(start.cr0)?;
+        }
+        let s = &start.segments;
+        // SAFETY: this vCPU's VMCB is owned by it and the offsets are
+        // documented architectural state-save fields.
+        unsafe {
+            write_segment(self.vmcb, SEG_ES, &s.es);
+            write_segment(self.vmcb, SEG_CS, &s.cs);
+            write_segment(self.vmcb, SEG_SS, &s.ss);
+            write_segment(self.vmcb, SEG_DS, &s.ds);
+            write_segment(self.vmcb, SEG_FS, &s.fs);
+            write_segment(self.vmcb, SEG_GS, &s.gs);
+            write_segment(self.vmcb, SEG_TR, &s.tr);
+            write_segment(self.vmcb, SEG_LDTR, &s.ldtr);
+            write::<u32>(self.vmcb, SEG_GDTR + SEG_LIMIT, start.gdtr.limit);
+            write::<u64>(self.vmcb, SEG_GDTR + SEG_BASE, start.gdtr.base);
+            write::<u32>(self.vmcb, SEG_IDTR + SEG_LIMIT, start.idtr.limit);
+            write::<u64>(self.vmcb, SEG_IDTR + SEG_BASE, start.idtr.base);
+            write::<u8>(self.vmcb, CPL, 0);
+            write::<u64>(self.vmcb, EFER, EFER_SVME);
+            write::<u64>(self.vmcb, CR0, start.cr0);
+            write::<u64>(self.vmcb, CR3, 0);
+            write::<u64>(self.vmcb, CR4, 0);
+            write::<u64>(self.vmcb, DR7, 0x400);
+            write::<u64>(self.vmcb, DR6, 0xffff_0ff0);
+            write::<u64>(self.vmcb, RFLAGS, 0x2);
+            write::<u64>(self.vmcb, RIP, start.rip);
+            write::<u64>(self.vmcb, RSP, start.rsp);
+            write::<u64>(self.vmcb, RAX, 0);
+            write::<u64>(self.vmcb, EVENTINJ, 0);
+            write::<u64>(self.vmcb, EXITINTINFO, 0);
+            write::<u64>(self.vmcb, INTERRUPT_SHADOW, 0);
+        }
+        self.regs = GuestRegs {
+            rsi: start.rsi,
+            ..GuestRegs::default()
+        };
+        self.nmi_pending = false;
+        if self.shadow.is_some() {
+            self.sync_paging();
+        }
+        Ok(())
     }
 
     fn field(&self, offset: u64) -> u64 {
@@ -319,6 +367,10 @@ impl Vcpu for SvmVcpu {
         // SAFETY: the VMCB built in `new`, loaded on this processor (so
         // `host_vmcb` is its host state).
         unsafe {
+            if self.nmi_pending && read::<u64>(self.vmcb, EVENTINJ) & EVENT_VALID == 0 {
+                write::<u64>(self.vmcb, EVENTINJ, 2 << 8 | EVENT_VALID);
+                self.nmi_pending = false;
+            }
             if core::mem::take(&mut self.moved) {
                 // Whatever the shadow tables asked for, all of the VM's
                 // entries go: this processor may hold stale ones.
@@ -491,6 +543,10 @@ impl Vcpu for SvmVcpu {
         })
     }
 
+    fn reset(&mut self, start: &StartState) -> Result<(), String> {
+        SvmVcpu::reset(self, start)
+    }
+
     fn inject_exception(&mut self, vector: u8, error: Option<u32>) -> Result<(), String> {
         // Real mode pushes no error code.
         let error = match error {
@@ -503,6 +559,11 @@ impl Vcpu for SvmVcpu {
             EVENTINJ,
             u64::from(vector) | EVENT_TYPE_EXCEPTION | EVENT_VALID | error,
         );
+        Ok(())
+    }
+
+    fn inject_nmi(&mut self) -> Result<(), String> {
+        self.nmi_pending = true;
         Ok(())
     }
 

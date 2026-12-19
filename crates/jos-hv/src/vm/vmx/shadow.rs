@@ -272,6 +272,13 @@ impl VmxShadow {
     pub fn mmu(&self) -> &Mmu {
         &self.mmu
     }
+
+    pub fn reset(&mut self, cr0: u64) -> Result<(), String> {
+        self.mmu.reset(cr0)?;
+        self.cr2 = 0;
+        self.vm86 = None;
+        Ok(())
+    }
 }
 
 impl VmxVcpu {
@@ -328,7 +335,7 @@ impl VmxVcpu {
 
     /// The VMCS from the guest's paging registers and mode: vm86 mode
     /// in and out, CR0, CR3, CR4, EFER, the exception bitmap.
-    fn sync_shadow(&mut self) -> Result<(), String> {
+    pub(super) fn sync_shadow(&mut self) -> Result<(), String> {
         let Some(s) = &self.shadow else {
             return Ok(());
         };

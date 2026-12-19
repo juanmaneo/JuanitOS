@@ -203,6 +203,7 @@ pub struct VmxVcpu {
     exit_reason: u32,
     exit_qualification: u64,
     exit_instruction_len: u64,
+    nmi_pending: bool,
     /// EFER and PAT are switched by VMCS controls (not MSR lists), so the
     /// host's go in the host-state fields.
     vmcs_switch: bool,
@@ -236,6 +237,114 @@ fn write_segment(seg: &Segment, sel: u64, base: u64, limit: u64, ar: u64) -> Res
 }
 
 impl VmxVcpu {
+    fn reset(&mut self, start: &StartState) -> Result<(), String> {
+        if let Some(shadow) = &mut self.shadow {
+            shadow.reset(start.cr0)?;
+        }
+        let s = &start.segments;
+        write_segment(
+            &s.cs,
+            GUEST_CS_SEL,
+            GUEST_CS_BASE,
+            GUEST_CS_LIMIT,
+            GUEST_CS_AR,
+        )?;
+        write_segment(
+            &s.ds,
+            GUEST_DS_SEL,
+            GUEST_DS_BASE,
+            GUEST_DS_LIMIT,
+            GUEST_DS_AR,
+        )?;
+        write_segment(
+            &s.es,
+            GUEST_ES_SEL,
+            GUEST_ES_BASE,
+            GUEST_ES_LIMIT,
+            GUEST_ES_AR,
+        )?;
+        write_segment(
+            &s.fs,
+            GUEST_FS_SEL,
+            GUEST_FS_BASE,
+            GUEST_FS_LIMIT,
+            GUEST_FS_AR,
+        )?;
+        write_segment(
+            &s.gs,
+            GUEST_GS_SEL,
+            GUEST_GS_BASE,
+            GUEST_GS_LIMIT,
+            GUEST_GS_AR,
+        )?;
+        write_segment(
+            &s.ss,
+            GUEST_SS_SEL,
+            GUEST_SS_BASE,
+            GUEST_SS_LIMIT,
+            GUEST_SS_AR,
+        )?;
+        write_segment(
+            &s.tr,
+            GUEST_TR_SEL,
+            GUEST_TR_BASE,
+            GUEST_TR_LIMIT,
+            GUEST_TR_AR,
+        )?;
+        write_segment(
+            &s.ldtr,
+            GUEST_LDTR_SEL,
+            GUEST_LDTR_BASE,
+            GUEST_LDTR_LIMIT,
+            GUEST_LDTR_AR,
+        )?;
+        w(GUEST_GDTR_BASE, start.gdtr.base)?;
+        w(GUEST_GDTR_LIMIT, u64::from(start.gdtr.limit))?;
+        w(GUEST_IDTR_BASE, start.idtr.base)?;
+        w(GUEST_IDTR_LIMIT, u64::from(start.idtr.limit))?;
+        w(
+            GUEST_CR0,
+            ctrl::guest_cr0(start.cr0, self.cr0_fixed0, self.cr0_fixed1),
+        )?;
+        w(CR0_READ_SHADOW, start.cr0)?;
+        w(GUEST_CR3, 0)?;
+        w(
+            GUEST_CR4,
+            ctrl::fixed_cr(CR4_VMXE, self.cr4_fixed0, self.cr4_fixed1),
+        )?;
+        w(CR4_READ_SHADOW, 0)?;
+        w(GUEST_DR7, 0x400)?;
+        w(GUEST_RSP, start.rsp)?;
+        w(GUEST_RIP, start.rip)?;
+        w(GUEST_RFLAGS, 0x2)?;
+        w(GUEST_PENDING_DEBUG, 0)?;
+        w(GUEST_SYSENTER_CS, 0)?;
+        w(GUEST_SYSENTER_ESP, 0)?;
+        w(GUEST_SYSENTER_EIP, 0)?;
+        w(GUEST_INTERRUPTIBILITY, 0)?;
+        w(GUEST_ACTIVITY_STATE, 0)?;
+        w(ENTRY_INTERRUPTION_INFO, 0)?;
+        w(ENTRY_EXCEPTION_ERROR_CODE, 0)?;
+        w(ENTRY_INSTRUCTION_LEN, 0)?;
+        if self.vmcs_switch {
+            w(GUEST_EFER, 0)?;
+            w(GUEST_PAT, RESET_PAT)?;
+        }
+        self.regs = GuestRegs {
+            rsi: start.rsi,
+            ..GuestRegs::default()
+        };
+        self.cr8 = 0;
+        self.nmi_pending = false;
+        self.exit_reason = 0;
+        self.exit_qualification = 0;
+        self.exit_instruction_len = 0;
+        if self.shadow.is_some() {
+            self.sync_shadow()?;
+        }
+        Ok(())
+    }
+
     /// Build the EPT and the VMCS, with the guest in `start`, on a
     /// processor in VMX operation. The VMCS is left cleared, ready to be
     /// loaded on any processor.
@@ -499,6 +608,7 @@ impl VmxVcpu {
             exit_reason: 0,
             exit_qualification: 0,
             exit_instruction_len: 0,
+            nmi_pending: false,
             vmcs_switch,
             shadow: None,
         };
@@ -675,6 +785,10 @@ impl Vcpu for VmxVcpu {
 
     fn run(&mut self) -> Result<Exit, String> {
         self.restore_cr2();
+        if self.nmi_pending && r(ENTRY_INTERRUPTION_INFO)? & INTR_VALID == 0 {
+            w(ENTRY_INTERRUPTION_INFO, (2 << 8) | INTR_VALID)?;
+            self.nmi_pending = false;
+        }
         // SAFETY: the VMCS built in `new` is current.
         let entered = unsafe { entry::run(&mut self.regs, self.launched) };
         self.save_cr2();
@@ -864,6 +978,10 @@ impl Vcpu for VmxVcpu {
         })
     }
 
+    fn reset(&mut self, start: &StartState) -> Result<(), String> {
+        VmxVcpu::reset(self, start)
+    }
+
     fn inject_exception(&mut self, vector: u8, error: Option<u32>) -> Result<(), String> {
         if let Some(done) = self.inject_real(vector) {
             return done;
@@ -875,6 +993,11 @@ impl Vcpu for VmxVcpu {
             w(ENTRY_EXCEPTION_ERROR_CODE, u64::from(code))?;
         }
         w(ENTRY_INTERRUPTION_INFO, info)
+    }
+
+    fn inject_nmi(&mut self) -> Result<(), String> {
+        self.nmi_pending = true;
+        Ok(())
     }
 
     fn interrupts_enabled(&self) -> bool {

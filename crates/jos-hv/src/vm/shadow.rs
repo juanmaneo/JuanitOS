@@ -206,6 +206,18 @@ impl Mmu {
         })
     }
 
+    /// Return the guest's paging state to the architectural reset values.
+    pub fn reset(&mut self, cr0: u64) -> Result<(), String> {
+        if !self.write_cr(0, cr0)? || !self.write_efer(0) {
+            return Err(String::from("shadow paging rejected INIT reset state"));
+        }
+        if !self.write_cr(4, 0)? || !self.write_cr(3, 0)? {
+            return Err(String::from("shadow paging rejected INIT reset registers"));
+        }
+        self.flush = Flush::All;
+        Ok(())
+    }
+
     /// The guest's paging registers, as it set them.
     pub fn guest(&self) -> Paging {
         self.shadow.guest()

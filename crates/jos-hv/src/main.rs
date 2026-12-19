@@ -545,7 +545,24 @@ fn run() -> bool {
         }
     };
     let mut jobs: Vec<Job> = Vec::new();
-    let count = config.vms.unwrap_or(1 + others.len());
+    let cpus = config.vcpus.unwrap_or(1);
+    let count = config.vms.unwrap_or_else(|| {
+        if config.vcpus.is_some() {
+            1
+        } else {
+            1 + others.len()
+        }
+    });
+    let frame_bytes = match u64::try_from(cpus)
+        .ok()
+        .and_then(|cpus| vms::VM_FRAMES.checked_mul(cpus))
+    {
+        Some(bytes) => bytes,
+        None => {
+            println!("vCPU frame allocation size overflows");
+            return false;
+        }
+    };
     let network = config.network();
     if network
         .iter()
@@ -570,7 +587,7 @@ fn run() -> bool {
         }
     };
     for i in 0..count {
-        let frames = match pm.carve(vms::VM_FRAMES) {
+        let frames = match pm.carve(frame_bytes) {
             Ok(frames) => frames,
             Err(e) => {
                 println!("VM {i}: {e}");
@@ -590,8 +607,7 @@ fn run() -> bool {
             }
         };
         let loaded = match load_guest(&mut pm, &guest, tsc_hz).and_then(|loaded| {
-            // One virtual CPU per VM; its virtio devices are found there.
-            let acpi = guest_acpi::tables(1, &devices.windows());
+            let acpi = guest_acpi::tables(cpus as u8, &devices.windows());
             loaded.memory.load(guest_acpi::RSDP_ADDR, &acpi)?;
             Ok(loaded)
         }) {
@@ -616,6 +632,7 @@ fn run() -> bool {
             tsc_hz,
             now,
             devices,
+            cpus,
         });
     }
     drop(guest);

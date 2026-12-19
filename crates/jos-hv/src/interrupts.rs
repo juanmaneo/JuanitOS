@@ -27,6 +27,8 @@ const PAGE_MASK: u64 = !0xfff;
 /// An action the vCPU layer must apply to the addressed processor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CpuEvent {
+    /// An external fixed interrupt became pending on this vCPU.
+    Interrupt,
     Init,
     Startup(u8),
     Nmi,
@@ -117,9 +119,13 @@ impl Interrupts {
             .collect();
         match message.delivery {
             Delivery::Fixed => {
-                for lapic in &mut self.lapics {
+                for (cpu, lapic) in self.lapics.iter_mut().enumerate() {
                     if lapic.matches(message.destination) {
                         lapic.receive(message);
+                        self.notifications.push(Notification {
+                            cpu,
+                            event: CpuEvent::Interrupt,
+                        });
                     }
                 }
             }
@@ -129,14 +135,31 @@ impl Interrupts {
                     .filter_map(|cpu| self.lapics.get(cpu).map(|lapic| (cpu, lapic.priority())))
                     .min_by_key(|(cpu, priority)| (*priority, *cpu))
                     .map(|(cpu, _)| cpu);
-                for (cpu, lapic) in self.lapics.iter_mut().enumerate() {
-                    if target == Some(cpu) {
-                        lapic.receive(message);
-                    }
+                for (cpu, lapic) in self
+                    .lapics
+                    .iter_mut()
+                    .enumerate()
+                    .filter(|(cpu, _)| Some(*cpu) == target)
+                {
+                    lapic.receive(message);
+                    self.notifications.push(Notification {
+                        cpu,
+                        event: CpuEvent::Interrupt,
+                    });
                 }
             }
             Delivery::Nmi => self.notify(targets, CpuEvent::Nmi),
-            Delivery::Init if message.level_assert => self.notify(targets, CpuEvent::Init),
+            Delivery::Init if message.level_assert => {
+                for (cpu, lapic) in self.lapics.iter_mut().enumerate() {
+                    if lapic.matches(message.destination) {
+                        lapic.reset_for_init();
+                        self.notifications.push(Notification {
+                            cpu,
+                            event: CpuEvent::Init,
+                        });
+                    }
+                }
+            }
             Delivery::StartUp => self.notify(targets, CpuEvent::Startup(message.vector)),
             Delivery::Init | Delivery::Smi | Delivery::ExtInt | Delivery::Reserved => {}
         }
@@ -479,7 +502,23 @@ mod tests {
         irqs.mmio_write_for(0, LAPIC + 0x300, 4, (1 << 14) | 0x50, 0);
         assert!(!irqs.pending_for(0));
         assert!(irqs.pending_for(2));
+        assert_eq!(
+            irqs.take_notifications(),
+            vec![Notification {
+                cpu: 2,
+                event: CpuEvent::Interrupt,
+            }]
+        );
         assert_eq!(irqs.acknowledge_for(2), Some(0x50));
+
+        irqs.mmio_write_for(2, LAPIC + 0x80, 4, 0x50, 0);
+        irqs.mmio_write_for(2, LAPIC + 0x320, 4, 0x40, 0);
+        irqs.mmio_write_for(2, LAPIC + 0x380, 4, 100, 0);
+        irqs.mmio_write_for(0, LAPIC + 0x310, 4, 2 << 24, 0);
+        irqs.mmio_write_for(0, LAPIC + 0x300, 4, (1 << 14) | 0x60, 0);
+        assert!(irqs.pending_for(2));
+        assert!(irqs.next_event_for(2).is_some());
+        irqs.take_notifications();
 
         irqs.mmio_write_for(0, LAPIC + 0x300, 4, (5 << 8) | (1 << 14) | (1 << 15), 0);
         assert_eq!(
@@ -489,6 +528,13 @@ mod tests {
                 event: CpuEvent::Init
             }]
         );
+        assert!(!irqs.pending_for(2));
+        assert_eq!(irqs.mmio_read_for(2, LAPIC + 0x80, 4, 0), Some(0));
+        assert_eq!(
+            irqs.mmio_read_for(2, LAPIC + 0x320, 4, 0),
+            Some(1 << 16)
+        );
+        assert_eq!(irqs.next_event_for(2), None);
         irqs.mmio_write_for(0, LAPIC + 0x300, 4, (6 << 8) | 0x80, 0);
         assert_eq!(
             irqs.take_notifications(),
@@ -524,6 +570,13 @@ mod tests {
         irqs.mmio_write_for(0, LAPIC + 0x300, 4, (1 << 8) | 0x60, 0);
         let pending = (0..3).filter(|cpu| irqs.pending_for(*cpu)).count();
         assert_eq!(pending, 1);
+        assert_eq!(
+            irqs.take_notifications(),
+            vec![Notification {
+                cpu: 0,
+                event: CpuEvent::Interrupt,
+            }]
+        );
         for cpu in 0..3 {
             irqs.acknowledge_for(cpu);
         }

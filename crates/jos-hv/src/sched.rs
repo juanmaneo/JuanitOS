@@ -2,9 +2,10 @@
 //! Which VM runs where and for how long: the scheduler's policy, apart
 //! from the processors that carry it out (`vms.rs` in the kernel).
 //!
-//! There can be more VMs than processors. Each VM has a home processor,
-//! whose run queue it is in; VMs are spread evenly over the processors
-//! as they are added ([`Scheduler::add`]). A VM is
+//! There can be more vCPUs than processors. Each VM or vCPU scheduling
+//! entity has a home processor, whose run queue it is in; entities are
+//! spread evenly over the processors as they are added
+//! ([`Scheduler::add`]). An entity is
 //!
 //! - [`State::Runnable`]: waiting in its queue for the processor;
 //! - [`State::Running`]: on a processor now;
@@ -15,25 +16,25 @@
 //!   reset, crashed).
 //!
 //! The policy is a weighted fair share, the idea behind Xen's credit
-//! scheduler and Linux's CFS: each VM has a weight (256 by default) and a
-//! virtual time that grows with the processor time it uses, divided by
-//! its weight; a processor runs the runnable VM of its queue with the
-//! least virtual time, for at most a time slice when others wait, so
-//! under contention each VM gets processor time in proportion to its
-//! weight. A VM that wakes up is placed half a slice ahead of the
+//! scheduler and Linux's CFS: each entity has a weight (256 by default)
+//! and a virtual time that grows with the processor time it uses, divided
+//! by its weight; a processor runs the runnable entity of its queue with
+//! the least virtual time, for at most a time slice when others wait, so
+//! under contention each entity gets processor time in proportion to its
+//! weight. A vCPU that wakes up is placed half a slice ahead of the
 //! queue's least virtual time (a sleeper's credit, like Xen's BOOST): it
-//! preempts a busy VM and takes its interrupt promptly, but cannot hoard
+//! preempts a busy entity and takes its interrupt promptly, but cannot hoard
 //! the time it spent asleep. Equal virtual times go round-robin.
 //!
-//! A processor whose queue has nothing runnable steals the next VM of
+//! A processor whose queue has nothing runnable steals the next entity of
 //! the busiest queue that has one waiting (work stealing); with nothing
-//! to steal either, it sleeps until its first blocked VM's deadline (and
-//! looks again a slice later while other processors have VMs). When a VM
+//! to steal either, it sleeps until its first blocked entity's deadline (and
+//! looks again a slice later while other processors have runnable entities). When a vCPU
 //! waits in a queue that an idle processor could take it from,
 //! [`Scheduler::kick`] names that processor, for the kernel to wake it
 //! with an inter-processor interrupt.
 //!
-//! A processor reports how its VM came back ([`Scheduler::put`]) and asks
+//! A processor reports how its entity came back ([`Scheduler::put`]) and asks
 //! what to do next ([`Scheduler::pick`]); both happen under one lock in
 //! the kernel. Times are TSC values; nothing here reads a clock.
 //!
@@ -55,6 +56,8 @@ pub const DEFAULT_SLICE_MS: u64 = 10;
 pub const MAX_SLICE_MS: u64 = 1_000;
 /// The most VMs a configuration may ask for.
 pub const MAX_VMS: usize = 64;
+/// The most virtual processors configured for one guest.
+pub const MAX_VCPUS: usize = 64;
 
 /// Where a VM or vCPU is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,6 +202,18 @@ impl Scheduler {
         self.vms.len() - 1
     }
 
+    /// Put a vCPU into the INIT wait state. Returns whether it changed.
+    pub fn init_vcpu(&mut self, vcpu: usize) -> bool {
+        let Some(entry) = self.vms.get_mut(vcpu) else {
+            return false;
+        };
+        if entry.state == State::Finished || entry.state == State::Starting {
+            return false;
+        }
+        entry.state = State::Starting;
+        true
+    }
+
     /// Make a startup-blocked vCPU runnable after its SIPI. Returns
     /// whether its state changed.
     pub fn wake_vcpu(&mut self, vcpu: usize) -> bool {
@@ -206,6 +221,19 @@ impl Scheduler {
             return false;
         };
         if entry.state != State::Starting {
+            return false;
+        }
+        entry.state = State::Runnable;
+        true
+    }
+
+    /// Wake a vCPU blocked by HLT after an interrupt. Returns whether
+    /// its state changed.
+    pub fn interrupt_vcpu(&mut self, vcpu: usize) -> bool {
+        let Some(entry) = self.vms.get_mut(vcpu) else {
+            return false;
+        };
+        if !matches!(entry.state, State::Blocked(_)) {
             return false;
         }
         entry.state = State::Runnable;
@@ -269,8 +297,8 @@ impl Scheduler {
             .vtime
             .saturating_add(u64::try_from(scaled).unwrap_or(u64::MAX));
         e.queued = clock;
-        let finished = e.state == State::Finished;
-        if !finished {
+        let running = e.state == State::Running(cpu);
+        if running {
             e.state = match how {
                 Yield::Preempted => State::Runnable,
                 Yield::Blocked(until) => {
@@ -281,7 +309,7 @@ impl Scheduler {
             };
         }
         if let Some(c) = self.cpus.get_mut(cpu) {
-            c.last = (how == Yield::Preempted && !finished).then_some(vm);
+            c.last = (how == Yield::Preempted && running).then_some(vm);
         }
     }
 
@@ -494,6 +522,8 @@ pub struct NetworkPort {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub vms: Option<usize>,
+    /// vCPUs in each guest; absent keeps the one-vCPU default.
+    pub vcpus: Option<usize>,
     pub slice_ms: u64,
     weights: Vec<(usize, u32)>,
     network: Vec<NetworkPort>,
@@ -503,6 +533,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             vms: None,
+            vcpus: None,
             slice_ms: DEFAULT_SLICE_MS,
             weights: Vec::new(),
             network: Vec::new(),
@@ -537,6 +568,13 @@ impl Config {
                     return Err("VMs must be 1 to 64");
                 }
                 self.vms = Some(n);
+            }
+            ["vcpus", n] => {
+                let n: usize = n.parse().map_err(|_| "not a number")?;
+                if !(1..=MAX_VCPUS).contains(&n) {
+                    return Err("vCPUs must be 1 to 64");
+                }
+                self.vcpus = Some(n);
             }
             ["slice", ms] => {
                 let ms: u64 = ms.parse().map_err(|_| "not a number")?;
@@ -840,7 +878,7 @@ mod tests {
         assert_eq!(homes, [0, 1, 2, 0, 1, 2, 0, 1]);
         // cpu 2's VMs and vm 6 finish: cpu 0 has two left, cpu 1 three.
         for vm in [2, 5, 6] {
-            s.put(2, vm, 0, Yield::Finished);
+            s.finish_vcpu(vm);
         }
         assert_eq!(run(&mut s, 2, 0).0, 1);
         assert_eq!(s.home(1), Some(2));
@@ -990,6 +1028,47 @@ mod tests {
     }
 
     #[test]
+    fn init_sipi_and_interrupt_transitions_are_distinct() {
+        let mut s = Scheduler::new(1, SLICE);
+        let vcpu = s.add(DEFAULT_WEIGHT);
+        assert!(s.init_vcpu(vcpu));
+        assert_eq!(s.state(vcpu), Some(State::Starting));
+        assert!(!s.init_vcpu(vcpu));
+        assert!(!s.interrupt_vcpu(vcpu));
+        assert!(!s.interrupt_vcpu(usize::MAX));
+        assert!(s.wake_vcpu(vcpu));
+        assert_eq!(s.state(vcpu), Some(State::Runnable));
+        assert_eq!(
+            s.pick(0, 0),
+            Pick::Run {
+                vm: vcpu,
+                until: u64::MAX
+            }
+        );
+        s.put(0, vcpu, 0, Yield::Blocked(100));
+        assert!(s.interrupt_vcpu(vcpu));
+        assert_eq!(s.state(vcpu), Some(State::Runnable));
+        assert!(!s.interrupt_vcpu(vcpu));
+        assert!(!s.init_vcpu(usize::MAX));
+    }
+
+    #[test]
+    fn init_applied_while_running_is_not_overwritten_by_yield() {
+        let mut s = Scheduler::new(1, SLICE);
+        let vcpu = s.add(DEFAULT_WEIGHT);
+        assert_eq!(
+            s.pick(0, 0),
+            Pick::Run {
+                vm: vcpu,
+                until: u64::MAX
+            }
+        );
+        assert!(s.init_vcpu(vcpu));
+        s.put(0, vcpu, 10, Yield::Preempted);
+        assert_eq!(s.state(vcpu), Some(State::Starting));
+    }
+
+    #[test]
     fn a_concurrently_finished_vcpu_is_not_requeued_when_it_yields() {
         let mut s = Scheduler::new(1, SLICE);
         let vcpu = s.add(DEFAULT_WEIGHT);
@@ -1012,11 +1091,13 @@ mod tests {
         assert_eq!(c, Config::default());
         assert!(problems.is_empty());
         assert_eq!(c.vms, None);
+        assert_eq!(c.vcpus, None);
         assert_eq!(c.slice_ms, DEFAULT_SLICE_MS);
         assert_eq!(c.weight(3), DEFAULT_WEIGHT);
 
         let text = "# eight VMs, short slices\n\
                     vms 8\n\
+                    vcpus 4\n\
                     slice 5   # ms\n\
                     \n\
                     weight 0 512\n\
@@ -1025,31 +1106,31 @@ mod tests {
         let (c, problems) = Config::parse(text);
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(c.vms, Some(8));
+        assert_eq!(c.vcpus, Some(4));
         assert_eq!(c.slice_ms, 5);
         assert_eq!(c.weight(0), 1024);
         assert_eq!(c.weight(2), 100);
         assert_eq!(c.weight(1), DEFAULT_WEIGHT);
         assert_eq!(c.slice_cycles(2_000_000_000), 10_000_000);
         assert_eq!(c.slice_cycles(0), 1);
+        let (_, invalid_vcpus) = Config::parse("vcpus invalid");
+        assert_eq!(invalid_vcpus.len(), 1);
+        assert_eq!(invalid_vcpus[0], "line 1: not a number: vcpus invalid");
 
-        let bad = "vms x\nvms 0\nvms 65\nslice 0\nslice 1001\nslice y\n\
-                   weight 1 0\nweight a 5\nweight 1 b\nweight 1 70000\n\
-                   frobnicate\nvms 3 4\nweight 64 5\n";
+        let bad = "vms x\nvms 0\nvms 65\nvcpus 0\nvcpus 65\nslice 0\nslice 1001\nslice y\nweight 1 0\nweight a 5\nweight 1 b\nweight 1 70000\nfrobnicate\nvms 3 4\nweight 64 5\n";
         let (c, problems) = Config::parse(bad);
         assert_eq!(c, Config::default());
-        assert_eq!(problems.len(), 13);
+        assert_eq!(problems.len(), 15);
         assert_eq!(problems[0], "line 1: not a number: vms x");
         assert_eq!(problems[1], "line 2: VMs must be 1 to 64: vms 0");
-        assert_eq!(
-            problems[4],
-            "line 5: the slice must be 1 to 1000 ms: slice 1001"
-        );
+        assert_eq!(problems[3], "line 4: vCPUs must be 1 to 64: vcpus 0");
+        assert_eq!(problems[4], "line 5: vCPUs must be 1 to 64: vcpus 65");
         assert_eq!(
             problems[6],
-            "line 7: weights must be 1 to 65535: weight 1 0"
+            "line 7: the slice must be 1 to 1000 ms: slice 1001"
         );
-        assert_eq!(problems[10], "line 11: not a setting: frobnicate");
-        assert_eq!(problems[12], "line 13: VM numbers are 0 to 63: weight 64 5");
+        assert_eq!(problems[12], "line 13: not a setting: frobnicate");
+        assert_eq!(problems[14], "line 15: VM numbers are 0 to 63: weight 64 5");
     }
 
     #[test]

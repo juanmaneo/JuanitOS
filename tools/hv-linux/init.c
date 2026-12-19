@@ -30,6 +30,9 @@
 #include <fcntl.h>
 
 #include <net/if.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <netinet/in.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -476,6 +479,86 @@ static void show(const char* path) {
   (void)close(in);
 }
 
+enum { SMP_WORKERS = 2, SMP_WORK = 20000000 };
+
+static atomic_int smp_ready;
+static atomic_int smp_go;
+static atomic_int smp_entered;
+static atomic_int smp_error;
+static int smp_cpu[SMP_WORKERS];
+
+static void* smp_worker(void* opaque) {
+  const int target = *(const int*)opaque;
+  cpu_set_t affinity;
+  volatile unsigned long work = 0;
+
+  CPU_ZERO(&affinity);
+  CPU_SET(target, &affinity);
+  if (0 != sched_setaffinity(0, sizeof affinity, &affinity)) {
+    atomic_store(&smp_error, 1);
+  }
+  atomic_fetch_add(&smp_ready, 1);
+  while (0 == atomic_load(&smp_go)) {
+    sched_yield();
+  }
+  smp_cpu[target] = sched_getcpu();
+  atomic_fetch_add(&smp_entered, 1);
+  while (SMP_WORKERS != atomic_load(&smp_entered)) {
+    sched_yield();
+  }
+  for (volatile unsigned long n = 0; n < SMP_WORK; n++) {
+    work += n;
+  }
+  if (0 == work) {
+    atomic_store(&smp_error, 1);
+  }
+  return NULL;
+}
+
+/* Pin two workers to different guest CPUs and release them together. */
+static int vcpu_test() {
+  pthread_t threads[SMP_WORKERS];
+  int targets[SMP_WORKERS] = {0, 1};
+  long online = sysconf(_SC_NPROCESSORS_ONLN);
+  int created = 0;
+
+  if (online < SMP_WORKERS) {
+    say("SMP: expected at least 2 online vCPUs, found %ld\n", online);
+    return -1;
+  }
+  for (int n = 0; n < SMP_WORKERS; n++) {
+    int error = pthread_create(&threads[n], NULL, smp_worker, &targets[n]);
+    if (0 != error) {
+      atomic_store(&smp_error, 1);
+      break;
+    }
+    created++;
+  }
+  if (SMP_WORKERS != created) {
+    atomic_store(&smp_go, 1);
+    for (int n = 0; n < created; n++) {
+      (void)pthread_join(threads[n], NULL);
+    }
+    say("SMP: could not create both pinned workers\n");
+    return -1;
+  }
+  while (SMP_WORKERS != atomic_load(&smp_ready)) {
+    sched_yield();
+  }
+  atomic_store(&smp_go, 1);
+  for (int n = 0; n < SMP_WORKERS; n++) {
+    (void)pthread_join(threads[n], NULL);
+  }
+  if (atomic_load(&smp_error) || 0 != smp_cpu[0] || 1 != smp_cpu[1]) {
+    say("SMP: workers did not execute on guest CPUs 0 and 1 (%d, %d)\n",
+        smp_cpu[0], smp_cpu[1]);
+    return -1;
+  }
+  say("SMP: online=%ld workers=%d executed on guest CPUs %d and %d\n", online,
+      SMP_WORKERS, smp_cpu[0], smp_cpu[1]);
+  return 0;
+}
+
 int main() {
   char cmdline[TEXT_MAX];
   struct utsname u;
@@ -505,6 +588,9 @@ int main() {
   (void)mount("proc", "/proc", "proc", 0, NULL);
   if (read_text("/proc/cmdline", cmdline, sizeof cmdline) < 0) {
     cmdline[0] = '\0';
+  }
+  if (NULL != strstr(cmdline, "jostest=vcpu") && 0 != vcpu_test()) {
+    return 1;
   }
   load_modules();
   console_test();

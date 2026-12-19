@@ -86,6 +86,10 @@ impl SvmShadow {
     pub fn mmu(&self) -> &Mmu {
         &self.mmu
     }
+
+    pub fn reset(&mut self, cr0: u64) -> Result<(), String> {
+        self.mmu.reset(cr0)
+    }
 }
 
 /// The VMCB offset of segment register `seg`.
@@ -124,7 +128,7 @@ impl SvmVcpu {
     }
 
     /// The VMCB's paging registers from the guest's.
-    fn sync_paging(&mut self) {
+    pub(super) fn sync_paging(&mut self) {
         let Some(s) = &self.shadow else {
             return;
         };
